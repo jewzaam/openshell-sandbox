@@ -25,7 +25,7 @@ trap 'rm -rf "$TMP"' EXIT
 WORK="${TMP}/work"
 mkdir -p "$WORK"
 cp -r "${REPO_ROOT}/scripts" "${REPO_ROOT}/config" "${REPO_ROOT}/policies" "$WORK/"
-printf 'OTEL_URL=http://x:4318\nPROMETHEUS_URL=http://x:9090\nLOKI_URL=http://x:3100\n' \
+printf "OTEL_URL=http://x:4318\nPROMETHEUS_URL=http://x:9090\nLOKI_URL=http://x:3100\nENV_EXCLUDE_PERSONAL='^(JIRA|ATLASSIAN)_'\n" \
     > "${WORK}/config/site.env"
 
 fail=0
@@ -35,6 +35,8 @@ run_create() {
     local profile="$1"
     env -i PATH="$PATH" HOME="$TMP/home" \
         OPENSHELL_SANDBOX_DEMO_OVERRIDE=probe \
+        OPENSHELL_SANDBOX_JIRA_USERNAME=jira-probe \
+        OPENSHELL_SANDBOX_ATLASSIAN_TOKEN=atlassian-probe \
         SANDBOX_PLAIN_MARKER=plain \
         SANDBOX_CLONE_SINCE=-3months \
         bash -c '
@@ -70,13 +72,34 @@ grep -qx 'SANDBOX_PROFILE=work' <<<"$work_out" \
 grep -q '^CLAUDE_DASHBOARD_HOST=\|^REVIEW_ORCHESTRATOR_' <<<"$work_out" \
     && { echo "FAIL: a removed hard-coded env var came back" >&2; fail=1; }
 
-# The prefix is not profile-filtered: which credential a sandbox carries is the
-# operator's call.
+# Work keeps the Jira exports: the exclusion is personal/home only.
+grep -qx 'JIRA_USERNAME=jira-probe' <<<"$work_out" \
+    || { echo "FAIL: work profile dropped a Jira export" >&2; fail=1; }
+
+# The prefix is otherwise not profile-filtered: which credential a sandbox
+# carries is the operator's call, minus ENV_EXCLUDE_PERSONAL.
 personal_out="$(run_create personal)" || true
 grep -qx 'DEMO_OVERRIDE=probe' <<<"$personal_out" \
     || { echo "FAIL: personal profile dropped the operator's export" >&2; fail=1; }
 grep -qx 'SANDBOX_PROFILE=personal' <<<"$personal_out" \
     || { echo "FAIL: generated SANDBOX_PROFILE missing on personal" >&2; fail=1; }
+grep -q '^JIRA_\|^ATLASSIAN_' <<<"$personal_out" \
+    && { echo "FAIL: ENV_EXCLUDE_PERSONAL did not drop a Jira/Atlassian export on personal" >&2; fail=1; }
+
+# home is treated like personal throughout, so the same pattern applies.
+home_out="$(run_create home)" || true
+grep -qx 'DEMO_OVERRIDE=probe' <<<"$home_out" \
+    || { echo "FAIL: home profile dropped an unrelated export" >&2; fail=1; }
+grep -q '^JIRA_\|^ATLASSIAN_' <<<"$home_out" \
+    && { echo "FAIL: ENV_EXCLUDE_PERSONAL did not drop a Jira/Atlassian export on home" >&2; fail=1; }
+
+# A malformed pattern must stop the run. `=~` returns 2 on one, and treating
+# that as "no match" would ship the very variables the knob exists to keep out.
+printf 'OTEL_URL=http://x:4318\nPROMETHEUS_URL=http://x:9090\nLOKI_URL=http://x:3100\nENV_EXCLUDE_PERSONAL="("\n' \
+    > "${WORK}/config/site.env"
+bad_out="$(run_create personal)" || true
+grep -q 'ENV_EXCLUDE_PERSONAL .* is not a valid ERE' <<<"$bad_out" \
+    || { echo "FAIL: malformed ENV_EXCLUDE_PERSONAL was not a hard error" >&2; fail=1; }
 
 [[ $fail -eq 0 ]] && echo "all sandbox-env checks passed"
 exit $fail

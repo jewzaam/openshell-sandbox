@@ -63,6 +63,24 @@ for site_var in OTEL_URL PROMETHEUS_URL LOKI_URL; do
     fi
 done
 
+# Optional: an ERE matching operator exports (written name, without the
+# OPENSHELL_SANDBOX_ prefix) that a credential-less sandbox must not receive.
+# Validated here, not at first use: `=~` with a malformed pattern returns 2 and
+# the override loop would treat that as "no match", silently shipping exactly
+# the variables this exists to keep out.
+if [[ -n "${ENV_EXCLUDE_PERSONAL:-}" ]]; then
+    # Read `=~`'s status directly: set -e would otherwise abort on the normal
+    # no-match (1) before the invalid-regex case (2) could be told apart.
+    set +e
+    [[ "" =~ ${ENV_EXCLUDE_PERSONAL} ]]
+    site_regex_rc=$?
+    set -e
+    if [[ $site_regex_rc -eq 2 ]]; then
+        echo "Error: ENV_EXCLUDE_PERSONAL in ${SITE_ENV} is not a valid ERE: ${ENV_EXCLUDE_PERSONAL}" >&2
+        exit 1
+    fi
+fi
+
 # Resolve only after the sandbox profile is known, including manifest-based
 # refresh/ensure. Selecting a Codex profile is not permission to publish it.
 resolve_provider_profiles() {
@@ -3772,15 +3790,29 @@ ENV_CONTENT+="OTEL_RESOURCE_ATTRIBUTES='${OTEL_ATTRS}'"$'\n'
 
 # Operator-supplied env, last so it wins over the identity defaults above.
 # Exported only (compgen -e): an unexported shell variable is not part of the
-# host env. Every profile accepts it — which credential a sandbox may carry is
-# now the operator's call, expressed by exporting it, not the profile's.
+# host env. Which credential a sandbox may carry is the operator's call,
+# expressed by exporting it, not the profile's — with one exception: a
+# credential-less profile drops exports whose unprefixed name matches
+# ENV_EXCLUDE_PERSONAL from site.env. The same shell exports work credentials
+# for every create, so without this a Jira token rides into a personal sandbox
+# that validate-profile.sh asserts is clean. Unset/empty drops nothing.
+env_exclude_re=""
+if personal_profile "$SANDBOX_PROFILE"; then
+    env_exclude_re="${ENV_EXCLUDE_PERSONAL:-}"
+fi
 override_count=0
+excluded_env_count=0
 while IFS= read -r var; do
     case "$var" in
         OPENSHELL_SANDBOX_?*) ;;
         *) continue ;;
     esac
-    ENV_CONTENT+="$(printf '%s=%q' "${var#OPENSHELL_SANDBOX_}" "${!var}")"$'\n'
+    env_name="${var#OPENSHELL_SANDBOX_}"
+    if [[ -n "$env_exclude_re" && "$env_name" =~ $env_exclude_re ]]; then
+        excluded_env_count=$((excluded_env_count + 1))
+        continue
+    fi
+    ENV_CONTENT+="$(printf '%s=%q' "$env_name" "${!var}")"$'\n'
     override_count=$((override_count + 1))
 done < <(compgen -e | sort)
 
@@ -3788,6 +3820,9 @@ if [[ $override_count -eq 0 ]]; then
     echo "⊘ No OPENSHELL_SANDBOX_ env vars set — sandbox gets telemetry identity only" >&2
 else
     echo "Passing $override_count OPENSHELL_SANDBOX_ env vars" >&2
+fi
+if [[ $excluded_env_count -gt 0 ]]; then
+    echo "⊘ Dropped ${excluded_env_count} matching ${env_exclude_re} (${SANDBOX_PROFILE} carries no work env vars)" >&2
 fi
 
 if [[ "$DRYRUN" == true ]]; then

@@ -21,12 +21,21 @@ create/refresh. Setting those variables is the operator's responsibility.
 
 A sandbox's profile still decides the network policy and which credential files
 are uploaded. It no longer decides which env vars travel: the prefix does, on
-every profile. `validate-profile.sh` checks for the variables it needs *inside*
-the sandbox — that is past the injection boundary and is allowed.
+every profile — with one exception. `ENV_EXCLUDE_PERSONAL` in `config/site.env`
+is an ERE matched against the unprefixed name, and the matching exports are
+dropped for `personal` and `home` (which every credential decision treats as
+one). Set it to `'^(JIRA|ATLASSIAN)_'` so one shell can export work
+credentials for every create without leaking them into a sandbox that
+`validate-profile.sh` asserts is clean. Unset means nothing is dropped, and a
+malformed pattern is a hard error rather than a silent no-match.
+
+`validate-profile.sh` checks for the variables it needs *inside* the sandbox —
+that is past the injection boundary and is allowed.
 
 `tests/test-sandbox-env.sh` proves the prefix rule, that only exported names
 travel, that an unexported shell variable does not, that a non-prefixed name
-never ships, and that the OTEL identity block survives.
+never ships, that `ENV_EXCLUDE_PERSONAL` drops only on personal/home, and that
+the OTEL identity block survives.
 
 ## Variables to set
 
@@ -64,6 +73,10 @@ them prefixed only if the sandbox should run with that value.
 
 The host-side context generators (`scripts/lib.sh`, `scode`) read the plain
 names from the host shell; they are separate from what the sandbox receives.
+
+On a host that exports these for work sandboxes, set
+`ENV_EXCLUDE_PERSONAL='^(JIRA|ATLASSIAN)_'` in `config/site.env` — otherwise
+they carry into every personal and home sandbox.
 
 ### Bound Codex/OpenCode providers
 
