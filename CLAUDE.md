@@ -61,7 +61,10 @@ is no default. `research` and `fetch-service` are policies only —
    elsewhere. It decides three things at once (credential uploads, rendered
    policy, which system-prompt fragment is appended) and only the create path
    writes all three; half-applied reads as applied. It does not decide env:
-   that is the operator's `OPENSHELL_SANDBOX_` exports.
+   that is the operator's `OPENSHELL_SANDBOX_` exports — except that a
+   credential-less profile drops exports matching `ENV_EXCLUDE_PERSONAL`
+   (site.env), the one knob that keeps a work shell's Jira exports out of a
+   personal sandbox `validate-profile.sh` asserts is clean.
    `--recreate NAME --profile <name>` is the only complete way to switch an
    existing sandbox. It is **required** on `--create`, `--recreate`, and on
    every `scode` invocation — reopening an existing sandbox included. Do not
@@ -752,7 +755,11 @@ is no default. `research` and `fetch-service` are policies only —
   `ANTHROPIC_API_KEY`, the Jira names, bound-provider keys and every tool
   setting arrive only as exported `OPENSHELL_SANDBOX_<NAME>`. There is no
   per-profile capture list; the profile decides policy and file uploads, not
-  env. `tests/test-claude-provider.sh`, `tests/test-sandbox-env.sh`.
+  env. The one exception is `ENV_EXCLUDE_PERSONAL` in `site.env`: on
+  personal/home, exports whose unprefixed name matches that ERE are dropped,
+  so a shell exporting work credentials for every create does not leak them
+  into a sandbox `validate-profile.sh` asserts is clean.
+  `tests/test-claude-provider.sh`, `tests/test-sandbox-env.sh`.
   The provider URL still has to be reachable: it works through the bound
   provider profile (`PROVIDER_PROFILES_WORK`), so a host that unbinds that
   provider from Codex loses Claude's path to it as well —
