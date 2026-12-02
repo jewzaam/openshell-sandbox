@@ -57,8 +57,19 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 # ponytail: no C compiler in this image, so cgo is off and a package that
 # imports "C" cannot build. Add build-essential if that ever blocks a real
 # test run; it is ~200MB for a case that has not come up.
-COPY --from=docker.io/library/golang:1.25 /usr/local/go /usr/local/go
+COPY --from=docker.io/library/golang:1.26 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH
+
+# oasdiff (OpenAPI breaking-change check), pinned to the version syntara pins
+# in backend/scripts/openapi/install-oasdiff.sh. That installer downloads a
+# GitHub release at run time and GitHub is in no policy, so the check cannot
+# install it from inside a sandbox. Built here from the module proxy, which
+# `golang-readonly` does reach. v1.18.5 requires Go >= 1.26, which is why the
+# toolchain above is 1.26 rather than 1.25. Cache dirs go under /tmp so the
+# module download does not bloat the layer.
+RUN GOBIN=/usr/local/bin GOMODCACHE=/tmp/gomodcache GOCACHE=/tmp/gocache \
+        go install github.com/oasdiff/oasdiff@v1.18.5 \
+    && rm -rf /tmp/gomodcache /tmp/gocache
 
 # Python tools
 # yq (kislyuk) wraps the jq installed above and takes jq filter syntax — not
