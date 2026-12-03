@@ -337,4 +337,16 @@ sb --upload probe
 grep -q "Sandbox changes not reconciled in myrepo" "${TMP}/last.log" \
     && fail "a sandbox .venv write produced the unreconciled warning"
 
+# --- --debug lists every path the change check selects, not just the first ---
+sleep 1
+echo a > "${REPO}/debug-a.txt"
+echo b > "${REPO}/debug-b.txt"
+sb --upload probe --debug
+grep -q 'Debug: myrepo paths newer than' "${TMP}/last.log" \
+    || fail "--debug did not announce the upload walk"
+grep -q 'debug-a.txt' "${TMP}/last.log" \
+    || fail "--debug omitted debug-a.txt"
+grep -q 'debug-b.txt' "${TMP}/last.log" \
+    || fail "--debug stopped at the first hit and omitted debug-b.txt"
+
 echo "all delta-transfer checks passed"

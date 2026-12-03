@@ -283,9 +283,14 @@ repo_sync_reference() {
 # (either direction) — including never having been transferred, or a manifest
 # that does not say.
 #
-# Says why on stderr as a bare fragment, naming no repo: upload_repo() captures
+# Says why on stdout as a bare fragment, naming no repo: upload_repo() captures
 # it and hangs it off its own `✓ Upload complete` line, which sits under an
 # openshell header that has already named one.
+#
+# Stderr is left for the caller to display. Under --debug it carries the full
+# hit list: the cheap walk below stops at the first newer path, which is enough
+# to decide, not enough to explain. upload_repo() captures stdout only, so
+# those lines reach the terminal directly rather than landing in the fragment.
 #
 # ponytail: mtime only, like make and like rsync's default. A file edited and
 # restored to its original size and mtime is missed. Content hashing a 59M .git
@@ -296,7 +301,7 @@ repo_changed_since_upload() {
     local sync_reference
     sync_reference="$(repo_sync_reference "$sandbox_dir" "$repo_name")"
     if [[ -z "$sync_reference" ]]; then
-        echo "has no previous transfer recorded" >&2
+        echo "has no previous transfer recorded"
         return 0
     fi
 
@@ -334,18 +339,26 @@ repo_changed_since_upload() {
     # reset` to unstage, with nothing else touched. The walk misses that;
     # --upload --force sends it.
     local repo_dir="${sandbox_dir}/${repo_name}" newer
-    newer=$(find "$repo_dir" -name .venv -prune -o -newermt "$sync_reference" \
-        ! -path "${repo_dir}/.git" \
-        ! -path "${repo_dir}/.git/index" \
-        ! -path "${repo_dir}/.git/index.lock" \
-        ! -path "${repo_dir}/.git/objects" \
-        ! -path "${repo_dir}/.git/FETCH_HEAD" \
-        ! \( -type d -path "${repo_dir}/.git/refs/remotes/*" \) \
-        -print -quit 2>/dev/null || true)
+    local find_expr=("$repo_dir" -name .venv -prune -o -newermt "$sync_reference"
+        ! -path "${repo_dir}/.git"
+        ! -path "${repo_dir}/.git/index"
+        ! -path "${repo_dir}/.git/index.lock"
+        ! -path "${repo_dir}/.git/objects"
+        ! -path "${repo_dir}/.git/FETCH_HEAD"
+        ! \( -type d -path "${repo_dir}/.git/refs/remotes/*" \))
+    newer=$(find "${find_expr[@]}" -print -quit 2>/dev/null || true)
     [[ -n "$newer" ]] || return 1
+    # Every hit, not just the first. Type and mtime on each line: a directory
+    # or a path whose content did not change is the answer to "why is this
+    # repo uploading again", and the plain path alone does not say which.
+    if [[ "${DEBUG:-false}" == true ]]; then
+        echo "Debug: ${repo_name} paths newer than ${sync_reference}:" >&2
+        find "${find_expr[@]}" \
+            -printf '    %y %TY-%Tm-%TdT%TH:%TM:%TS %P\n' 2>/dev/null >&2 || true
+    fi
     local tail=""
     [[ "$newer" == "$repo_dir" ]] || tail=" (${newer#"${repo_dir}/"})"
-    echo "newer than ${sync_reference}${tail}" >&2
+    echo "newer than ${sync_reference}${tail}"
 }
 
 # ---------------------------------------------------------------------------

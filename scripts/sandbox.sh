@@ -261,7 +261,8 @@ OPTIONS:
     --list            List sandboxes
     --fetch-service   Start the outbound fetch service, follow its log, stop it on exit
     --dryrun          Print commands instead of running them
-    --debug           Show all commands as they run (set -x)
+    --debug           Show all commands as they run (set -x), and every path a
+                      change check selects rather than just the first
     --help            Show this help
 
 EXAMPLES:
@@ -751,6 +752,8 @@ drop_newer_sandbox_files() {
         target="${stage}/${repo_name}/${rel}"
         real_target="$(realpath -m -- "$target")"
         [[ "$real_target" == "${stage_root}/"* ]] || continue
+        [[ "$DEBUG" != true ]] \
+            || echo "Debug: ${repo_name} sandbox copy newer, not overwritten: ${rel}" >&2
         rm -f -- "$target"
     done < "$conflict_file"
     rm -rf "$list_dir" "$conflict_file"
@@ -858,7 +861,7 @@ upload_repo() {
     local why="" delta_since=""
     if [[ "$FORCE_MODE" == true ]]; then
         generate_repo_context "$sandbox_dir" "$repo_name" "${effective_profile:-${SANDBOX_PROFILE:-}}"
-    elif why=$(repo_changed_since_upload "$sandbox_dir" "$repo_name" 2>&1); then
+    elif why=$(repo_changed_since_upload "$sandbox_dir" "$repo_name"); then
         : # held until the upload finishes, then hung off the ✓ line below
         delta_since="$(repo_sync_reference "$sandbox_dir" "$repo_name")"
     else
@@ -1069,16 +1072,30 @@ sandbox_clean_repos() {
     # -prune also stops the walk descending it at all, which is most of the
     # inodes in a Python repo.
     out=$(openshell sandbox exec --name "$os_name" "${GW_FLAG[@]}" -- bash -c '
+debug="$1"
 check() {
     d="/sandbox/source/$1"
     [ -d "$d" ] || return 0
+    if [ "$debug" = true ]; then
+        # Every hit, one DIRTY line each, for the same reason the upload walk
+        # does: the verdict needs the first path, the explanation needs all.
+        n=$(find "$d" -name .venv -prune -o -newermt "$2" \
+            ! -path "$d/.git" ! -path "$d/.git/index" ! -path "$d/.git/index.lock" \
+            -print 2>/dev/null)
+        if [ -n "$n" ]; then
+            printf "%s\n" "$n" | while IFS= read -r p; do echo "DIRTY $1 $p"; done
+        else
+            echo "CLEAN $1"
+        fi
+        return 0
+    fi
     n=$(find "$d" -name .venv -prune -o -newermt "$2" \
         ! -path "$d/.git" ! -path "$d/.git/index" ! -path "$d/.git/index.lock" \
         -print -quit 2>/dev/null)
     [ -n "$n" ] && echo "DIRTY $1 $n" || echo "CLEAN $1"
 }
 '"$script"'
-echo WALKED' 2>/dev/null) || {
+echo WALKED' _ "$DEBUG" 2>/dev/null) || {
         [[ "$DEBUG" != true ]] || echo "Download reason: remote change scan failed, pulling all repos" >&2
         return 0
     }
