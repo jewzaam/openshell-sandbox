@@ -1000,6 +1000,7 @@ sandbox_unreconciled_repos() {
         --no-git-ignore "$stage" /sandbox/source/
     out=$(run openshell sandbox exec --name "$os_name" "${GW_FLAG[@]}" -- bash -c '
 cd /sandbox/source
+debug="$2"
 IFS=$(printf "\t")
 while read -r repo since; do
     [ -d "$repo" ] || continue
@@ -1014,16 +1015,23 @@ while read -r repo since; do
     else
         cp /tmp/unrec /tmp/unrec.rem
     fi
-    [ -s /tmp/unrec.rem ] && echo "DIRTY $repo"
+    if [ -s /tmp/unrec.rem ]; then
+        echo "DIRTY $repo"
+        if [ "$debug" = true ]; then
+            while IFS= read -r -d "" p; do printf "PATH\t%s\t%s\n" "$repo" "$p"; done < /tmp/unrec.rem
+        fi
+    fi
 done < "$1/refs"
 rm -rf "$1" /tmp/unrec /tmp/unrec.rem
-' _ "$remote_dir" 2>/dev/null) || {
+' _ "$remote_dir" "$DEBUG" 2>/dev/null) || {
         rm -rf "$stage"
         echo "Warning: could not check for unreconciled sandbox changes" >&2
         return 0
     }
     rm -rf "$stage"
-    awk '/^DIRTY /{print $2}' <<<"$out"
+    # PATH lines are carried through only for --debug; the repo list is what
+    # the caller iterates.
+    awk '/^DIRTY /{print $2} /^PATH\t/{print}' <<<"$out"
 }
 
 # Names the repos the sandbox has NOT touched since host and sandbox were last
@@ -1129,6 +1137,17 @@ host_newer_paths() {
         \( -type f -o -type l \) -print0 2>/dev/null ) | LC_ALL=C sort -z
 }
 
+# Under --debug, list a NUL-separated path stream one per line, indented under
+# the warning that named the repo. Silent otherwise; the caller still decides
+# whether the stream is worth producing.
+debug_paths() {
+    [[ "$DEBUG" == true ]] || return 0
+    local p
+    while IFS= read -r -d "" p; do
+        printf '    %s\n' "$p" >&2
+    done
+}
+
 download_sandbox() {
     local sandbox_name="$1" sandbox_dir="$2"
     local manifest="${sandbox_dir}/manifest.json" since=""
@@ -1164,10 +1183,14 @@ download_sandbox() {
             # delta ran, but host work newer than the last agreement is still
             # unreconciled. One line, same as a pulled repo.
             since="$(repo_sync_reference "$sandbox_dir" "$repo_name")"
-            if [[ -n "$since" ]] \
-                && [[ "$(host_newer_paths "${sandbox_dir}/${repo_name}" "$since" | wc -c)" -gt 0 ]]
-            then
-                echo "${MARK_WARN} Host changes not reconciled in ${repo_name} (--upload sends them to the sandbox)" >&2
+            if [[ -n "$since" ]]; then
+                local host_pending_file="${dl_tmp}/openshell-host-pending-${repo_name}"
+                host_newer_paths "${sandbox_dir}/${repo_name}" "$since" > "$host_pending_file"
+                if [[ -s "$host_pending_file" ]]; then
+                    echo "${MARK_WARN} Host changes not reconciled in ${repo_name} (--upload sends them to the sandbox)" >&2
+                    debug_paths < "$host_pending_file"
+                fi
+                rm -f "$host_pending_file"
             fi
             continue
         fi
@@ -1319,17 +1342,19 @@ download_sandbox() {
             # written, so subtracting it leaves host-only work; a conflict kept
             # on the host is in it by construction.
             if [[ "$DRYRUN" != true ]]; then
-                local remaining
-                remaining=$( LC_ALL=C comm -z -23 \
+                local remaining_file="${dl_tmp}/openshell-remaining-${repo_name}"
+                LC_ALL=C comm -z -23 \
                     <( host_newer_paths "${sandbox_dir}/${repo_name}" "$since" ) \
                     <( cd "${dl_tmp}/${repo_name}" && find . \
                         -name .venv -prune -o \
                         \( -type f -o -type l \) -print0 | LC_ALL=C sort -z ) \
-                    | wc -c )
-                if (( remaining > 0 )); then
+                    > "$remaining_file"
+                if [[ -s "$remaining_file" ]]; then
                     host_pending=true
                     echo "${MARK_WARN} Host changes not reconciled in ${repo_name} (--upload sends them to the sandbox)" >&2
+                    debug_paths < "$remaining_file"
                 fi
+                rm -f "$remaining_file"
             fi
         else
             # Content decides what gets written, not timestamps. tar does
@@ -1420,6 +1445,11 @@ upload_sandbox() {
         for repo_name in $repos; do
             grep -Fqx "${repo_name}" <<<"$dirty" || continue
             echo "${MARK_WARN} Sandbox changes not reconciled in ${repo_name} (--download brings them to the host)" >&2
+            [[ "$DEBUG" != true ]] || awk -F '\t' -v repo="$repo_name" '
+                $1 == "PATH" && $2 == repo {
+                    gsub(/[[:cntrl:]]/, "", $3)
+                    printf "    %s\n", $3 > "/dev/stderr"
+                }' <<<"$dirty"
         done
     fi
     if [[ -n "$refs" ]]; then
