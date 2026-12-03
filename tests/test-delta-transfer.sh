@@ -182,7 +182,7 @@ echo keep > "${REPO}/.venv/bin/pyvenv.cfg"
 echo "host only" > "${REPO}/host-only.txt"
 sleep 1
 : > "$CALL_LOG"
-sb --download probe
+sb --download probe --debug
 [[ "$(cat "${REPO}/edit.txt")" == "from the sandbox" ]] \
     || fail "delta download did not bring the sandbox edit"
 [[ "$(cat "${REPO}/big.bin")" == "big" ]] \
@@ -193,6 +193,8 @@ sb --download probe
     || fail "delta download deleted a host-only file written since the last agreement"
 grep -q "Host changes not reconciled in myrepo" "${TMP}/last.log" \
     || fail "download did not warn about the kept host-only file"
+grep -qx '    ./host-only.txt' "${TMP}/last.log" \
+    || fail "--debug did not list the unreconciled host path"
 [[ ! -e "${REPO}/mirror.txt" ]] \
     || fail "delta download left a sandbox-side deletion"
 [[ -f "${REPO}/.venv/bin/pyvenv.cfg" ]] \
@@ -231,13 +233,17 @@ sleep 1
 echo "host older" > "${REPO}/edit.txt"
 sleep 1
 echo "sandbox newer" > "${REMOTE}/edit.txt"
-sb --upload probe
+sb --upload probe --debug
 [[ "$(cat "${REMOTE}/edit.txt")" == "sandbox newer" ]] \
     || fail "delta upload overwrote a sandbox file newer than the host's"
 grep -q "Sandbox changes not reconciled in myrepo" "${TMP}/last.log" \
     || fail "upload did not warn about unreconciled sandbox changes"
 grep -q -- "--download brings them" "${TMP}/last.log" \
     || fail "upload warning did not name the reconciling direction"
+grep -qx '    myrepo/edit.txt' "${TMP}/last.log" \
+    || fail "--debug did not list the unreconciled sandbox path"
+grep -q 'Debug: myrepo sandbox copy newer, not overwritten: edit.txt' "${TMP}/last.log" \
+    || fail "--debug did not name the sandbox-newer conflict while staging"
 
 # --force is the override.
 sb --upload probe --force
@@ -280,10 +286,12 @@ grep -q "Sandbox changes not reconciled in myrepo" "${TMP}/last.log" \
 sb --upload probe --force
 sleep 1
 echo "host drift" > "${REPO}/host-drift.txt"
-sb --download probe
+sb --download probe --debug
 [[ ! -e "${REMOTE}/host-drift.txt" ]] || fail "download pushed a host-only file to the sandbox"
 grep -q "Host changes not reconciled in myrepo" "${TMP}/last.log" \
     || fail "skipped download did not warn about host-only changes"
+grep -qx '    ./host-drift.txt' "${TMP}/last.log" \
+    || fail "--debug did not list the host path on a skipped download"
 
 # --- a successful delta does not warn about the paths it just sent ---
 sb --upload probe --force
