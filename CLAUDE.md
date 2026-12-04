@@ -20,6 +20,18 @@ is no default. `research` and `fetch-service` are policies only —
   fallback. Supplies `OTEL_URL`, `PROMETHEUS_URL`, `LOKI_URL`, all required.
   It holds no default profile: that decides which credentials leave the host,
   so it is named per command or the command does not run.
+  Host scripts run from a sandbox's synced copy of this repo
+  (`~/sandboxes/<name>/openshell-sandbox/scripts/...`) read **that copy's**
+  `config/site.env` (`sandbox.sh` reads it from beside itself). The file is
+  gitignored and round-trips with repo transfers, so the copy can hold a stale
+  or template one. Observed: values identical to `config/site.env.example` and
+  no `PROVIDER_PROFILES_*` line, which built a sandbox whose policy blocked the
+  Claude provider, Prometheus, Loki and the OTEL collector
+  (`bin/validate-profile.sh` reported all four blocked), and whose recorded
+  provider bindings then made `--refresh` refuse ("Provider profile bindings
+  changed or were never recorded"). Run host scripts from the real checkout.
+  Doing otherwise also runs sandbox-edited code on the host with the host's
+  credentials.
 - `policies/local.yaml` — gitignored, for local overrides.
 - `docs/configuration-model.md` — a **draft** proposal, not implemented. Do not
   read it as current behavior.
@@ -859,6 +871,12 @@ Hard-won, and referenced by number from `sandbox.sh` and
 23. The proxy resets any request whose path contains `%2f` or `%2F`, so **no scoped npm package can be installed from inside a sandbox**. Measured against `registry.npmjs.org` with the `npm-readonly` block in force: `/express` → 200, `/@openai/codex` → 200, `/@openai%2fcodex` → connection reset (curl exit 56, `%{http_code}` 000). npm always encodes the scope separator, so `npm install @scope/pkg` fails with `ECONNRESET ... socket hang up` and reads as a flaky network. Every scoped tool has to be baked into the Containerfile. The image build runs on the host and is not subject to this.
 
 24. **Go resolves modules through the public proxy only.** The `golang-readonly` block reaches `proxy.golang.org` and `sum.golang.org`, nothing else, so a `go.mod` that needs a private module or a run with `GOPROXY=direct` fails on the VCS fetch — GitHub is not in any policy. Vendor the dependency on the host, or add the host it fetches from. The toolchain itself is baked (`COPY --from=golang`), with no C compiler beside it: cgo is off, and a package importing `"C"` cannot build in here.
+
+25. `openshell sandbox exec` rejects any single command argument longer than 32768 bytes: `× code: 'Client specified an invalid argument', message: "command argument 4 exceeds 32768 byte limit"` (N is the 0-based index of the argument after `--`). Observed with a ~36 KB script passed as an argument to `bash -c`. Put large content in a file with `openshell sandbox upload` (upload a directory, gotchas 11 and 12) and pass only the path. `scripts/pr-autoreview.py` `upload_recipe()` does this.
+
+26. Killing the local `openshell sandbox exec` client (SIGTERM/SIGKILL of the host process) does not stop the command running inside the sandbox; it runs to completion. Observed: a recipe started over exec kept running after the host runner was stopped. Anything that must survive or be stopped has to be managed inside the sandbox — `scripts/pr-autoreview.py` runs recipes detached with `setsid` and polls an exit-code file; stopping the sandbox is what kills them.
+
+27. Inside a sandbox, killing a process group (`os.killpg`, `kill -- -PGID`) fails with EPERM ("Operation not permitted"), while `os.kill` on a single pid works. Kill a tree by walking `/proc` parent links (`scripts/pr-autoreview.py` `_kill_tree`). Measured in-sandbox.
 
 ## Other gotchas
 
