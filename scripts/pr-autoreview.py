@@ -51,7 +51,7 @@ SANDBOX_SH = SCRIPT_DIR / "sandbox.sh"
 SANDBOXES_DIR = Path.home() / "sandboxes"
 DEFAULT_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "pr-autoreview" / "config.json"
 
-MAX_PARALLEL_CAP = 3
+DEFAULT_MAX_PARALLEL = 3
 SEARCH_LIMIT = 1000  # the search API's own ceiling per query
 BACKOFF_S = [15 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60]  # last value repeats
 GH_TIMEOUT_S = 120
@@ -83,6 +83,10 @@ KEEP_SANDBOXES = False
 # exits: without this it records a failure (seen: "exit -15" in last_error,
 # attempts 1, a backoff) for a review the person merely stopped.
 STOPPING = threading.Event()
+
+# Set by every attempt as it ends, so the loop ticks at once and fills the
+# freed slot instead of waiting out the rest of --interval.
+WAKE = threading.Event()
 
 _children_lock = threading.Lock()
 _children: set[int] = set()  # pids of running subprocesses
@@ -238,9 +242,9 @@ def gateway_flag() -> list[str]:
 def load_config(path: Path) -> dict:
     cfg = json.loads(path.read_text(encoding="utf-8"))
     cfg["state_dir"] = Path(os.path.expanduser(cfg.get("state_dir", "~/.local/state/pr-autoreview")))
-    cfg["max_parallel"] = int(cfg.get("max_parallel", MAX_PARALLEL_CAP))
-    if not 1 <= cfg["max_parallel"] <= MAX_PARALLEL_CAP:
-        raise ValueError(f"max_parallel must be 1..{MAX_PARALLEL_CAP}, got {cfg['max_parallel']}")
+    cfg["max_parallel"] = int(cfg.get("max_parallel", DEFAULT_MAX_PARALLEL))
+    if cfg["max_parallel"] < 1:
+        raise ValueError(f"max_parallel must be 1 or more, got {cfg['max_parallel']}")
     cfg["attempt_timeout_s"] = int(cfg.get("attempt_timeout_s", 3 * 60 * 60))
     entries = cfg.get("entries") or []
     if not entries:
@@ -473,8 +477,9 @@ def stop_sandbox(name: str, *, timeout_s: float = 600) -> None:
         run(["openshell", "sandbox", "stop", *gateway_flag(), openshell_name(name)], timeout_s=timeout_s)
 
 
-_KEPT_LOGGED: set[str] = set()
-_DONE_LOGGED: set[str] = set()
+def _tally(counts, what: str) -> None:
+    if counts is not None:
+        counts[what] = counts.get(what, 0) + 1
 
 
 def delete_sandbox(name: str) -> bool:
@@ -482,10 +487,7 @@ def delete_sandbox(name: str) -> bool:
     if not name or not sandbox_exists(name):
         return True
     if KEEP_SANDBOXES:
-        if name not in _KEPT_LOGGED:  # once per run, not every tick
-            _KEPT_LOGGED.add(name)
-            log(f"{name}: kept (--keep-sandboxes); inspect with: sandbox.sh --sessions {name}")
-        return False
+        return False  # kept: pr-autoreview-tui.py shows it and how to reach it
     try:
         run([SANDBOX_SH, "--delete", name], timeout_s=600)
         return True
@@ -721,10 +723,10 @@ def attempt(cfg: dict, me: str, entry: dict, key: Key, view: dict, slot_fd: int)
         if not landed:
             raise StepError(f"post exited 0 but GitHub shows no review by {me} at {key.sha}")
         state.update(phase="posted", finished_at=time.time(), last_error="", posted_as=landed,
-                     pr_url=view["url"])
+                     pr_url=view["url"], findings=findings_by_severity(key.dir / "out"))
         state["sandbox_deleted"] = delete_sandbox(name)
         key.save(state)
-        log(f"{tag}: {_done_note(landed)}: {view['url']}")
+        log(f"{tag}: {_done_note(landed)}: {view['url']}{_severity_note(state)}")
     except InFlightUnknown as exc:
         log(f"{tag}: in flight, not resumed this tick ({exc}); left running, looked at again next tick")
     except Exception as exc:  # noqa: BLE001 - every failure must advance the backoff
@@ -750,6 +752,39 @@ def attempt(cfg: dict, me: str, entry: dict, key: Key, view: dict, slot_fd: int)
     finally:
         os.close(slot_fd)
         key.unlock()
+        WAKE.set()
+
+
+SEVERITIES = ("critical", "important", "suggestion", "needs-review")
+
+
+def findings_by_severity(out: Path):
+    """Severity counts from the recipe's findings file ({} for none found), or
+    None when there is not exactly one readable Findings-*.json in out/: the
+    runner does not know a recipe's file names, so it does not guess."""
+    files = [p for p in out.glob("Findings-*.json")
+             if not p.name.endswith(("-supplementary.json", "-intent.json"))] if out.is_dir() else []
+    if len(files) != 1:
+        return None
+    try:
+        found = json.loads(files[0].read_text(encoding="utf-8")).get("findings") or []
+    except (OSError, json.JSONDecodeError):
+        return None
+    counts: dict[str, int] = {}
+    for f in found:
+        sev = str(f.get("severity") or "unknown")
+        counts[sev] = counts.get(sev, 0) + 1
+    return counts
+
+
+def _severity_note(state: dict) -> str:
+    counts = state.get("findings")
+    if not isinstance(counts, dict):
+        return ""
+    if not counts:
+        return " (no findings)"
+    order = [k for k in SEVERITIES if k in counts] + sorted(k for k in counts if k not in SEVERITIES)
+    return " (" + ", ".join(f"{counts[k]} {k}" for k in order) + ")"
 
 
 def _fill(arg: str, fill: dict) -> str:
@@ -762,12 +797,14 @@ def _fill(arg: str, fill: dict) -> str:
 # Tick
 # ---------------------------------------------------------------------------
 
-def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
+def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False, counts=None):
     """Decide whether this PR's head is due for an attempt.
 
     Returns (key dir name, candidate). The name is None when the head could not
     be read. A candidate is (attempts, next_attempt_at, entry, key, view) with
-    the key's lock held; the caller starts it or unlocks it. `force` ignores
+    the key's lock held; the caller starts it or unlocks it. Routine outcomes
+    (running, backoff, done) are tallied in `counts` for the tick's summary
+    line instead of a line each. `force` ignores
     the retry backoff (--pr); a head already reviewed is still never re-run.
     """
     try:
@@ -778,7 +815,7 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
     entry = matching_entry(cfg, repo)
     key = Key(cfg, repo, pr, view["headRefOid"])
     if not key.try_lock():
-        log(f"{repo}#{pr}: skip, attempt already running")
+        _tally(counts, "running")
         return key.dir.name, None
     try:
         state = key.load()
@@ -789,9 +826,7 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
             key.unlock()
             return key.dir.name, None
         if done:
-            if key.dir.name not in _DONE_LOGGED:  # still requested but done: say so once per run
-                _DONE_LOGGED.add(key.dir.name)
-                log(f"{repo}#{pr}: done at {key.sha[:7]}, {_done_note(done)}")
+            _tally(counts, "done")
             if state.get("sandbox_name") and not state.get("sandbox_deleted"):
                 state["sandbox_deleted"] = delete_sandbox(state["sandbox_name"])
                 key.save(state)
@@ -803,8 +838,7 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
                      "sandbox_name": state.get("sandbox_name", "")}
             key.save(state)
         if not force and time.time() < state.get("next_attempt_at", 0):
-            when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(state["next_attempt_at"]))
-            log(f"{repo}#{pr}: skip, attempt {state.get('attempts', 0)} failed, retry after {when}")
+            _tally(counts, "in backoff")
             key.unlock()
             return key.dir.name, None
         return key.dir.name, (state.get("attempts", 0), state.get("next_attempt_at", 0), entry, key, view)
@@ -813,7 +847,7 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
         raise
 
 
-def start_due(cfg: dict, me: str, due: list, threads: list) -> None:
+def start_due(cfg: dict, me: str, due: list, threads: list, counts=None) -> None:
     """Start due heads, never-attempted first, into the free slots.
 
     Order: first attempts, then retries by fewest failures, then longest
@@ -824,7 +858,7 @@ def start_due(cfg: dict, me: str, due: list, threads: list) -> None:
     for attempts, _, entry, key, view in due:
         slot = try_slot(cfg, retry=attempts > 0)
         if slot is None:
-            log(f"{key.repo}#{key.pr}: due, no free slot{' a retry may use' if attempts else ''}; next tick")
+            _tally(counts, "waiting for a slot")
             key.unlock()
             continue
         thread = threading.Thread(target=attempt, args=(cfg, me, entry, key, view, slot), daemon=True)
@@ -877,7 +911,14 @@ def resume_in_flight(cfg: dict, me: str, threads: list) -> set[str]:
 
 
 def cleanup(cfg: dict, me: str, active: set[str], unknown: set[tuple[str, int]]) -> None:
-    """Retire keys whose PR closed, moved to a new commit, or stopped asking.
+    """Retire keys whose PR closed or moved to a new commit.
+
+    Decided only from each PR's own record (gh pr view), never from a PR
+    being missing from the search: GitHub's search can answer 200 with
+    results left out (incomplete_results, which gh search does not surface),
+    and that read as "no longer requested" deleted live state. An open PR on
+    the same commit is never removed here; it is simply not worked on while
+    it is not requested.
 
     `active` are this tick's current keys; `unknown` are PRs still requested
     whose head could not be read this tick, so none of their keys is touched.
@@ -906,21 +947,22 @@ def _cleanup_key(cfg: dict, me: str, kdir: Path, active: set[str], unknown: set)
     try:
         try:
             view = pr_view(key.repo, key.pr)
-            done = reviewed_at(key.repo, key.pr, key.sha, me) if view["state"] == "OPEN" else False
-        except (StepError, json.JSONDecodeError) as exc:
-            log(f"cleanup {kdir.name}: lookup failed, retried next tick: {exc}")
+            superseded = view["state"] != "OPEN" or view["headRefOid"] != key.sha
+            done = "" if superseded else reviewed_at(key.repo, key.pr, key.sha, me)
+        except (StepError, json.JSONDecodeError, KeyError) as exc:
+            log(f"cleanup {kdir.name}: lookup failed, retried later: {exc}")
             return
         st["cleanup_checked_at"] = time.time()
-        if not (st.get("sandbox_deleted") or delete_sandbox(st.get("sandbox_name", ""))):
-            key.save(st)
-            return
-        superseded = view["state"] != "OPEN" or view["headRefOid"] != key.sha
-        if superseded or not done:
+        if superseded:
+            if not (st.get("sandbox_deleted") or delete_sandbox(st.get("sandbox_name", ""))):
+                key.save(st)
+                return
             shutil.rmtree(kdir)
-            log(f"cleanup {kdir.name}: removed ({'closed or new commit' if superseded else 'no longer requested'})")
-        else:
-            st["sandbox_deleted"] = True
-            key.save(st)
+            log(f"cleanup {kdir.name}: removed (PR {view['state'].lower()} or moved to a new commit)")
+            return
+        if done and not st.get("sandbox_deleted"):
+            st["sandbox_deleted"] = delete_sandbox(st.get("sandbox_name", ""))
+        key.save(st)
     finally:
         key.unlock()
 
@@ -937,9 +979,10 @@ def tick(cfg: dict) -> tuple[list, bool]:
     resumed = resume_in_flight(cfg, me, threads)
     prs, search_ok = search_requested(cfg)
     active, unknown, due = set(resumed), set(), []
+    counts: dict[str, int] = {}
     for repo, pr in prs:
         try:
-            name, candidate = evaluate(cfg, me, repo, pr)
+            name, candidate = evaluate(cfg, me, repo, pr, counts=counts)
         except Exception as exc:  # noqa: BLE001 - one bad PR must not stop the others
             log(f"{repo}#{pr}: {type(exc).__name__}: {exc}; retried next tick")
             name, candidate = None, None
@@ -949,9 +992,12 @@ def tick(cfg: dict) -> tuple[list, bool]:
         active.add(name)
         if candidate:
             due.append(candidate)
-    start_due(cfg, me, due, threads)
-    log(f"tick: {len(prs)} requested, {len(due)} due, {len(threads)} started"
-        + ("" if search_ok else ", search incomplete (cleanup skipped)"))
+    start_due(cfg, me, due, threads, counts)
+    counts["started"] = len(threads)
+    parts = [f"{counts[k]} {k}" for k in ("running", "started", "waiting for a slot", "in backoff", "done")
+             if counts.get(k)]
+    log(f"tick: {len(prs)} requested" + (f": {', '.join(parts)}" if parts else "")
+        + ("" if search_ok else "; search incomplete (cleanup skipped)"))
     if search_ok:
         cleanup(cfg, me, active, unknown)
     return threads, search_ok and not unknown
@@ -1045,7 +1091,9 @@ def main(argv=None) -> int:
             for thread in threads:
                 thread.join()
             return 0 if ok else 1
-        time.sleep(args.interval)
+        # Wait for the interval, or less if an attempt finished meanwhile.
+        WAKE.wait(args.interval)
+        WAKE.clear()
 
 
 if __name__ == "__main__":

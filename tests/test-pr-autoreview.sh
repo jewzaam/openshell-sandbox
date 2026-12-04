@@ -27,7 +27,8 @@
 #   - a leftover manifest with no container is removed and rebuilt
 #   - first attempts go before retries, and retries never take the last slot
 #   - a held lock is skipped
-#   - closed PRs are cleaned up, but never on a tick whose search failed
+#   - closed PRs are cleaned up, but never on a tick whose search failed; an
+#     open PR on the same commit is never removed for missing from a search
 #   - an output archive escaping its directory is refused
 #   - the recipe runs detached: a hung one is stopped at the attempt timeout;
 #     one that outlives the runner is reattached to (resumed before any new
@@ -39,7 +40,8 @@
 #   - outputs over the size cap are refused before extraction
 #   - a corrupt state file is logged and skipped; the rest of the tick runs
 #   - --once exits 1 when detection failed; errors omit the recipe body
-#   - max_parallel above 3 is rejected
+#   - a finished attempt wakes the loop, so a freed slot is filled at once
+#   - max_parallel takes any value of 1 or more; below 1 is refused
 #
 # Run: tests/test-pr-autoreview.sh
 
@@ -185,7 +187,8 @@ mv "${BIN}/sandbox.sh" "${TMP}/scripts/sandbox.sh"
 RUNNER="${TMP}/scripts/pr-autoreview.py"
 
 mkdir -p "${TMP}/fixture"
-echo '{"findings":[]}' > "${TMP}/fixture/Findings-review-pr-7.json"
+echo '{"findings":[{"severity":"critical"},{"severity":"suggestion"},{"severity":"suggestion"}]}' \
+    > "${TMP}/fixture/Findings-review-pr-7.json"
 tar -C "${TMP}/fixture" -cf "$F/out.tar" .
 
 RECIPE="${TMP}/recipe.sh"
@@ -251,6 +254,9 @@ check "recipe text shipped" grep -qx 'echo review "$PR_NUMBER"' "$F/recipe-recei
 check "start passes repo, PR and an attempt token" \
     grep -qE '^org/repo 7 [0-9a-f]{32}$' <<<"$(paste -sd' ' "$F/recipe-args")"
 check "outputs collected" test -f "${K7}/out/Findings-review-pr-7.json"
+check "posted line: PR link and findings by severity" \
+    grep -q "org/repo#7@abcdef0: reviewed (COMMENTED): https://github.com/org/repo/pull/7 (1 critical, 2 suggestion)" "${TMP}/runner.log"
+check "severity counts saved in state" test "$(state "${K7}/state.json" findings)" = "{'critical': 1, 'suggestion': 2}"
 check "post placeholders filled" \
     grep -qx "post 7 https://github.com/org/repo/pull/7 ${SHA} ${K7}/out" "$F/post.log"
 check "sandbox deleted after post" test ! -d "${HOME}/sandboxes/repo-pr-7-${SHA7}"
@@ -293,8 +299,8 @@ check "error recorded with the recipe's exit code and log" grep -q "recipe exite
 check "error omits the recipe body" bash -c '! grep -q "echo review" "$1"' _ "${K8}/state.json"
 tick
 check "backoff holds the retry" test "$(count sandbox.log 'ensure repo-pr-8')" = 1
-check "skip reason logged" grep -q "org/repo#8: skip, attempt 1 failed, retry after" "${TMP}/runner.log"
-check "tick summary logged" grep -q "tick: 2 requested, 0 due, 0 started" "${TMP}/runner.log"
+check "routine skips are counted, not logged per PR" bash -c '! grep -q "org/repo#8: skip" "$1"' _ "${TMP}/runner.log"
+check "tick summary counts them" grep -q "tick: 2 requested: 1 in backoff, 1 done" "${TMP}/runner.log"
 
 echo "== changed recipe resets backoff"
 rm "$F/recipe_rc"
@@ -391,6 +397,19 @@ views_before=$(count gh.log "pr view 7 ")
 tick
 tick
 check "posted head out of the search: no lookups within the hour" test "$(count gh.log "pr view 7 ")" = "$views_before"
+
+echo "== missing from a successful search is not evidence: an open head's state is kept"
+# GitHub's search can answer 200 with results left out (incomplete_results).
+view 95 "$SHA" OPEN
+K95="${STATE}/org_repo_95_${SHA}"
+mkdir -p "${K95}/out"
+echo "{\"repo\":\"org/repo\",\"pr\":95,\"sha\":\"${SHA}\",\"phase\":\"outputs_collected\",\"attempts\":2,\"next_attempt_at\":0}" > "${K95}/state.json"
+search                              # a "successful" search that left PR 95 out
+tick
+check "open, same commit, unreviewed: state kept" test -d "$K95"
+check "and its collected outputs untouched" test "$(state "${K95}/state.json" phase)" = outputs_collected
+check "no removal logged" bash -c '! grep -q "cleanup org_repo_95" "$1"' _ "${TMP}/runner.log"
+rm -rf "$K95"
 
 echo "== cleanup waits for a good search, then retires closed PRs"
 view 7 "$SHA" CLOSED
@@ -611,7 +630,7 @@ view 40 "$SHA" OPEN
 view 41 "$SHA" OPEN
 python3 -I "$RUNNER" --config "$CFG" --keep-sandboxes --pr org/repo#40 2>>"${TMP}/runner.log" || true
 check "posted sandbox kept" test -d "${HOME}/sandboxes/repo-pr-40-${SHA7}"
-check "says how to inspect" grep -q "inspect with: sandbox.sh --sessions repo-pr-40-${SHA7}" "${TMP}/runner.log"
+check "a kept sandbox is not logged" bash -c '! grep -q "repo-pr-40-abcdef0: kept" "$1"' _ "${TMP}/runner.log"
 echo 1 > "$F/recipe_rc"
 stops=$(count openshell.log 'sandbox stop sb-repo-pr-41')
 python3 -I "$RUNNER" --config "$CFG" --keep-sandboxes --pr org/repo#41 2>>"${TMP}/runner.log" || true
@@ -650,7 +669,7 @@ check "invalid edit logged, last good config kept" grep -q "not reloaded, keepin
 check "kept running on it: new PR picked up" test "$(count sandbox.log 'ensure repo-pr-70')" -ge 1
 check "a valid edit applies without a restart" grep -q -- "ensure repo-pr-71-abcdef0 --profile home" "$F/sandbox.log"
 
-echo "== --keep-sandboxes: a kept sandbox is announced once per run, not every tick"
+echo "== routine states are counted on the tick line, not logged per PR every tick"
 # A done head still in the search, whose sandbox exists: every tick tries to
 # delete it, and --keep-sandboxes refuses every time.
 mkdir -p "${HOME}/sandboxes/repo-pr-40-${SHA7}"
@@ -666,15 +685,39 @@ for _ in $(seq 100); do (( $(grep -c "^.* tick: " "${TMP}/keep-loop.log" 2>/dev/
 kill "$(cat "${TMP}/keep-loop.pid")" 2>/dev/null || true
 wait 2>/dev/null || true
 check "three ticks ran" test "$(grep -c " tick: " "${TMP}/keep-loop.log")" -ge 3
-check "kept sandbox announced once" test "$(grep -c "repo-pr-40-${SHA7}: kept" "${TMP}/keep-loop.log")" = 1
-check "done head announced once" test "$(grep -c "org/repo#40: done at" "${TMP}/keep-loop.log")" = 1
+check "no per-PR lines for a kept sandbox or a done head" \
+    bash -c '! grep -qE "repo-pr-40-abcdef0: kept|org/repo#40: done" "$1"' _ "${TMP}/keep-loop.log"
+check "the tick line counts the done head" grep -q "tick: 1 requested: 1 done" "${TMP}/keep-loop.log"
 search
 
-echo "== max_parallel above 3 rejected"
-write_config 4
+echo "== a finished attempt wakes the loop: the free slot is filled at once"
+write_config 1
+search 91 92
+view 91 "$SHA" OPEN
+view 92 "$SHA" OPEN
+( python3 -I "$RUNNER" --config "$CFG" --interval 60 2>"${TMP}/wake-loop.log" & echo $! > "${TMP}/wake-loop.pid"; wait ) &
+start=$SECONDS
+for _ in $(seq 100); do
+    (( $(count sandbox.log 'ensure repo-pr-91') + $(count sandbox.log 'ensure repo-pr-92') >= 2 )) && break
+    sleep 0.2
+done
+took=$(( SECONDS - start ))
+kill "$(cat "${TMP}/wake-loop.pid")" 2>/dev/null || true
+wait 2>/dev/null || true
+check "one slot: both PRs started" test "$(( $(count sandbox.log 'ensure repo-pr-91') + $(count sandbox.log 'ensure repo-pr-92') ))" = 2
+check "the second started well inside the 60s interval" test "$took" -lt 20
+write_config 3
+search
+
+echo "== max_parallel: any value of 1 or more is the user's call"
+search
+write_config 5
 if python3 -I "$RUNNER" --config "$CFG" --once 2>"${TMP}/cfg.err"; then rc=0; else rc=$?; fi
-check "exit 2" test "$rc" = 2
-check "says why" grep -q "max_parallel must be 1..3" "${TMP}/cfg.err"
+check "5 accepted" test "$rc" = 0
+write_config 0
+if python3 -I "$RUNNER" --config "$CFG" --once 2>"${TMP}/cfg.err"; then rc=0; else rc=$?; fi
+check "0 refused: exit 2" test "$rc" = 2
+check "says why" grep -q "max_parallel must be 1 or more, got 0" "${TMP}/cfg.err"
 
 if (( fail )); then
     echo "--- runner log"

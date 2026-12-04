@@ -125,6 +125,9 @@ class Head:
         lines = [self.name, f"status: {self.status}"]
         if st.get("pr_url"):
             lines.append(st["pr_url"])
+        if isinstance(st.get("findings"), dict):
+            counts = st["findings"]
+            lines.append("findings: " + (", ".join(f"{v} {k}" for k, v in counts.items()) or "none"))
         lines.append("")
         for key in ("phase", "attempts", "posted_as", "sandbox_name", "sandbox_deleted", "config_hash"):
             if key in st:

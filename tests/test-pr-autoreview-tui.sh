@@ -38,7 +38,7 @@ head_state() { # head_state PR JSON-FIELDS
     echo "{\"repo\":\"org/repo\",\"pr\":$1,\"sha\":\"${SHA}\",$2}" > "${S}/org_repo_$1_${SHA}/state.json"
 }
 now=$(date +%s)
-head_state 1 '"phase":"posted","posted_as":"COMMENTED","finished_at":'"$now"',"attempts":0,"sandbox_deleted":true,"pr_url":"https://github.com/org/repo/pull/1"'
+head_state 1 '"phase":"posted","posted_as":"COMMENTED","finished_at":'"$now"',"attempts":0,"sandbox_deleted":true,"pr_url":"https://github.com/org/repo/pull/1","findings":{"critical":1,"suggestion":2}'
 head_state 2 '"phase":"posted","posted_as":"PENDING","finished_at":'"$now"',"attempts":0'
 head_state 3 '"attempts":2,"next_attempt_at":'"$((now + 3600))"',"last_error":"exit 1: recipe\nline two of the error","sandbox_name":"repo-pr-3-abcdef0"'
 head_state 4 '"phase":"outputs_collected","attempts":1,"next_attempt_at":'"$((now + 600))"
@@ -77,6 +77,7 @@ check "review session id" grep -q "claude --resume 3603970a-fede-4503-9a0e-272a3
 check "sessions hint" grep -q "sessions: sandbox.sh --sessions repo-pr-3-abcdef0" <<<"$out"
 check "shell hint" grep -q "shell:    sandbox.sh --connect repo-pr-3-abcdef0" <<<"$out"
 check "PR link shown" grep -q "    https://github.com/org/repo/pull/1" <<<"$out"
+check "findings by severity shown" grep -q "    findings: 1 critical, 2 suggestion" <<<"$out"
 
 echo "== read-only"
 after=$(cd "$S" && find . -type f -exec sha256sum {} + | sort)
