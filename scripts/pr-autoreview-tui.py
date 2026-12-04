@@ -133,8 +133,8 @@ class Head:
             if st.get(key):
                 lines.append(f"{key}: {_clock(st[key])}")
         if st.get("sandbox_name") and not st.get("sandbox_deleted"):
-            lines += ["", f"sandbox: sandbox.sh --connect {st['sandbox_name']}",
-                      "  inside: sessions   (live view of its Claude sessions)"]
+            lines += ["", f"sessions: sandbox.sh --sessions {st['sandbox_name']}",
+                      f"shell:    sandbox.sh --connect {st['sandbox_name']}"]
         review = self.dir / "out" / "01-review.json"
         try:
             session = json.loads(review.read_text(encoding="utf-8")).get("session_id")

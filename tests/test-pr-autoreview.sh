@@ -223,6 +223,13 @@ search() { # search PR...
 tick() { python3 -I "$RUNNER" --config "$CFG" --once 2>>"${TMP}/runner.log" || true; }
 count() { grep -c -- "$2" "$F/$1" 2>/dev/null || true; }
 state() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"; }
+an_hour_passes() { # an_hour_passes KEYDIR: cleanup may look at it again
+    python3 - "$1/state.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); s["cleanup_checked_at"] = 0
+json.dump(s, open(sys.argv[1], "w"))
+PY
+}
 reset_backoff() { # reset_backoff KEYDIR
     python3 - "$1/state.json" <<'PY'
 import json, sys
@@ -378,8 +385,16 @@ exec 9>&-
 check "locked key not started" test "$(count sandbox.log 'ensure repo-pr-9')" = 0
 rm -rf "$K9"
 
+echo "== a head no longer requested is looked up at most once an hour"
+search
+views_before=$(count gh.log "pr view 7 ")
+tick
+tick
+check "posted head out of the search: no lookups within the hour" test "$(count gh.log "pr view 7 ")" = "$views_before"
+
 echo "== cleanup waits for a good search, then retires closed PRs"
 view 7 "$SHA" CLOSED
+an_hour_passes "$K7"
 search
 touch "$F/search.fail"
 tick
@@ -596,7 +611,7 @@ view 40 "$SHA" OPEN
 view 41 "$SHA" OPEN
 python3 -I "$RUNNER" --config "$CFG" --keep-sandboxes --pr org/repo#40 2>>"${TMP}/runner.log" || true
 check "posted sandbox kept" test -d "${HOME}/sandboxes/repo-pr-40-${SHA7}"
-check "says how to inspect" grep -q "inspect with: sandbox.sh --connect repo-pr-40-${SHA7}" "${TMP}/runner.log"
+check "says how to inspect" grep -q "inspect with: sandbox.sh --sessions repo-pr-40-${SHA7}" "${TMP}/runner.log"
 echo 1 > "$F/recipe_rc"
 stops=$(count openshell.log 'sandbox stop sb-repo-pr-41')
 python3 -I "$RUNNER" --config "$CFG" --keep-sandboxes --pr org/repo#41 2>>"${TMP}/runner.log" || true
@@ -634,6 +649,26 @@ cp "${TMP}/config.good" "$CFG"
 check "invalid edit logged, last good config kept" grep -q "not reloaded, keeping the previous one: config has no entries" "${TMP}/loop.log"
 check "kept running on it: new PR picked up" test "$(count sandbox.log 'ensure repo-pr-70')" -ge 1
 check "a valid edit applies without a restart" grep -q -- "ensure repo-pr-71-abcdef0 --profile home" "$F/sandbox.log"
+
+echo "== --keep-sandboxes: a kept sandbox is announced once per run, not every tick"
+# A done head still in the search, whose sandbox exists: every tick tries to
+# delete it, and --keep-sandboxes refuses every time.
+mkdir -p "${HOME}/sandboxes/repo-pr-40-${SHA7}"
+echo '{"openshell_name":"sb-repo-pr-40-abcdef0"}' > "${HOME}/sandboxes/repo-pr-40-${SHA7}/manifest.json"
+python3 - "${STATE}/org_repo_40_${SHA}/state.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); s["sandbox_deleted"] = False
+json.dump(s, open(sys.argv[1], "w"))
+PY
+search 40
+( python3 -I "$RUNNER" --config "$CFG" --keep-sandboxes --interval 1 2>"${TMP}/keep-loop.log" & echo $! > "${TMP}/keep-loop.pid"; wait ) &
+for _ in $(seq 100); do (( $(grep -c "^.* tick: " "${TMP}/keep-loop.log" 2>/dev/null || echo 0) >= 3 )) && break; sleep 0.2; done
+kill "$(cat "${TMP}/keep-loop.pid")" 2>/dev/null || true
+wait 2>/dev/null || true
+check "three ticks ran" test "$(grep -c " tick: " "${TMP}/keep-loop.log")" -ge 3
+check "kept sandbox announced once" test "$(grep -c "repo-pr-40-${SHA7}: kept" "${TMP}/keep-loop.log")" = 1
+check "done head announced once" test "$(grep -c "org/repo#40: done at" "${TMP}/keep-loop.log")" = 1
+search
 
 echo "== max_parallel above 3 rejected"
 write_config 4

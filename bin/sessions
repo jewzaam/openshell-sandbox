@@ -15,7 +15,8 @@
 # and tool results (←); thinking is not shown. Refreshes every 2s and follows
 # the end until you scroll.
 #
-# Sorted newest created first, so rows only move when a session starts; `s`
+# Sorted oldest created first, so rows only move when a session starts
+# (new ones append at the bottom); `s`
 # toggles to last updated (rows move whenever an agent writes), `r` reverses.
 # The time shown is the one being sorted on.
 #
@@ -161,7 +162,7 @@ SORTS = {
 }
 
 
-def discover(root: Path, known: dict, sort: str = "created", newest_first: bool = True) -> list:
+def discover(root: Path, known: dict, sort: str = "created", newest_first: bool = False) -> list:
     for path in root.glob("*/*.jsonl"):
         if path not in known:
             known[path] = Session(path)
@@ -189,7 +190,7 @@ def _wrap(lines: list[str], width: int) -> list[str]:
     return out
 
 
-def tui(stdscr, root: Path, sort: str = "created", newest_first: bool = True):
+def tui(stdscr, root: Path, sort: str = "created", newest_first: bool = False):
     """Run until q; returns the selected session's path (printed on exit)."""
     curses.curs_set(0)
     curses.mousemask(curses.ALL_MOUSE_EVENTS | getattr(curses, "REPORT_MOUSE_POSITION", 0))
@@ -286,7 +287,7 @@ def main() -> int:
     parser.add_argument("--dump", type=Path, metavar="FILE", help="print one session's lines and exit")
     parser.add_argument("--list", action="store_true", help="print the session list in sort order and exit")
     parser.add_argument("--sort", choices=list(SORTS), default="created", help="initial sort (s toggles)")
-    parser.add_argument("--oldest-first", action="store_true", help="initial direction (r toggles)")
+    parser.add_argument("--newest-first", action="store_true", help="initial direction (r toggles); default oldest first")
     args = parser.parse_args()
     if args.dump:
         session = Session(args.dump)
@@ -300,10 +301,10 @@ def main() -> int:
         return 0
     if args.list:
         now = time.time()
-        for session in discover(args.root, {}, args.sort, not args.oldest_first):
+        for session in discover(args.root, {}, args.sort, args.newest_first):
             print(list_row(session, args.sort, now))
         return 0
-    last = curses.wrapper(tui, args.root, args.sort, not args.oldest_first)
+    last = curses.wrapper(tui, args.root, args.sort, args.newest_first)
     if last:
         # The id to question it later: claude --resume <stem>
         print(f"last viewed: {last}  (claude --resume {last.stem})")

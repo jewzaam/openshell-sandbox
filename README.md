@@ -33,7 +33,7 @@ SDLC skill access. Podman-based, rootless.
 - Clones repos on host (SSH works), uploads to sandbox for private repo support
 - Uploads `~/.claude/` config with symlinks resolved (skills, plugins, settings)
 - `/sandbox/bin/` on PATH for arbitrary user scripts
-- `sessions` (in `/sandbox/bin`; also runs on the host as `bin/sessions`): live TUI of every Claude session under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`), clickable; text, tool calls and results; newest created first, `s` toggles last updated, `r` reverses
+- `sessions` (in `/sandbox/bin`; also runs on the host as `bin/sessions`): live TUI of every Claude session under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`), clickable; text, tool calls and results; oldest created first, `s` toggles last updated, `r` reverses
 
 ## Installation
 
@@ -133,6 +133,7 @@ Common options below; `sandbox.sh --help` lists every one.
 | `--policy FILE` | Override policy file (default: the profile's own) |
 | `--gateway NAME` | OpenShell gateway |
 | `--connect [NAME]` | Reconnect to existing sandbox (launches the selected harness) |
+| `--sessions [NAME]` | Open the live session viewer (`bin/sessions`) in an existing sandbox instead of an agent |
 | `--delete [NAME]` | Delete sandbox and local state |
 | `--rename NEW` | From inside `~/sandboxes/<name>/`: confirm, move the directory to `NEW`, then `--refresh` it and connect (`--no-connect` stops after the refresh). No recreate: the container keeps running under its `sb-<hash>`, and the old name is free to reuse, since new sandboxes get a random openshell name. OTEL `project`/`sandbox.source` change for sessions started after the rename. A failed refresh stays pending for the next connect (`tests/test-rename.sh`) |
 | `--reap` | Pick idle sandboxes to delete in fzf, then confirm. Offers a stopped container with its directory, a directory with no container, and an `sb-<hash>` container with no directory. Columns show dirty repos, stashes and unpushed commits in the host copy |
