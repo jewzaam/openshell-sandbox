@@ -74,7 +74,8 @@ check "in flight with no runner" grep -q "in flight, no runner attached" <<<"$(r
 echo "== detail"
 check "full last error" grep -q "    line two of the error" <<<"$out"
 check "review session id" grep -q "claude --resume 3603970a-fede-4503-9a0e-272a33abb081" <<<"$out"
-check "sandbox connect hint" grep -q "sandbox.sh --connect repo-pr-3-abcdef0" <<<"$out"
+check "sessions hint" grep -q "sessions: sandbox.sh --sessions repo-pr-3-abcdef0" <<<"$out"
+check "shell hint" grep -q "shell:    sandbox.sh --connect repo-pr-3-abcdef0" <<<"$out"
 check "PR link shown" grep -q "    https://github.com/org/repo/pull/1" <<<"$out"
 
 echo "== read-only"

@@ -55,6 +55,10 @@ MAX_PARALLEL_CAP = 3
 SEARCH_LIMIT = 1000  # the search API's own ceiling per query
 BACKOFF_S = [15 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60]  # last value repeats
 GH_TIMEOUT_S = 120
+# A head that is no longer requested (posted, or the request withdrawn) is
+# looked up by cleanup at most this often, until its PR closes or moves on:
+# each lookup is two gh calls, and there can be many such heads.
+CLEANUP_EVERY_S = 60 * 60
 # A head is reviewed once the gh user has one of these on it. The automation
 # posts COMMENTED; a person, or a later post command, may request changes or
 # approve, and any of them answers the review request. PENDING is the gh user's
@@ -469,12 +473,18 @@ def stop_sandbox(name: str, *, timeout_s: float = 600) -> None:
         run(["openshell", "sandbox", "stop", *gateway_flag(), openshell_name(name)], timeout_s=timeout_s)
 
 
+_KEPT_LOGGED: set[str] = set()
+_DONE_LOGGED: set[str] = set()
+
+
 def delete_sandbox(name: str) -> bool:
     """Delete one sandbox this runner created. True when it is gone."""
     if not name or not sandbox_exists(name):
         return True
     if KEEP_SANDBOXES:
-        log(f"{name}: kept (--keep-sandboxes); inspect with: sandbox.sh --connect {name}")
+        if name not in _KEPT_LOGGED:  # once per run, not every tick
+            _KEPT_LOGGED.add(name)
+            log(f"{name}: kept (--keep-sandboxes); inspect with: sandbox.sh --sessions {name}")
         return False
     try:
         run([SANDBOX_SH, "--delete", name], timeout_s=600)
@@ -731,7 +741,7 @@ def attempt(cfg: dict, me: str, entry: dict, key: Key, view: dict, slot_fd: int)
         key.save(state)
         log(f"{tag}: attempt {attempts} failed, next in {wait_s // 60}m: {exc}")
         if KEEP_SANDBOXES:
-            log(f"{name}: left running (--keep-sandboxes); inspect with: sandbox.sh --connect {name}")
+            log(f"{name}: left running (--keep-sandboxes); inspect with: sandbox.sh --sessions {name}")
             return
         try:
             stop_sandbox(name)
@@ -779,7 +789,9 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False):
             key.unlock()
             return key.dir.name, None
         if done:
-            log(f"{repo}#{pr}: done at {key.sha[:7]}, {_done_note(done)}")
+            if key.dir.name not in _DONE_LOGGED:  # still requested but done: say so once per run
+                _DONE_LOGGED.add(key.dir.name)
+                log(f"{repo}#{pr}: done at {key.sha[:7]}, {_done_note(done)}")
             if state.get("sandbox_name") and not state.get("sandbox_deleted"):
                 state["sandbox_deleted"] = delete_sandbox(state["sandbox_name"])
                 key.save(state)
@@ -886,6 +898,8 @@ def _cleanup_key(cfg: dict, me: str, kdir: Path, active: set[str], unknown: set)
     st = json.loads(state_file.read_text(encoding="utf-8"))
     if (st["repo"], st["pr"]) in unknown:
         return
+    if time.time() - st.get("cleanup_checked_at", 0) < CLEANUP_EVERY_S:
+        return
     key = Key(cfg, st["repo"], st["pr"], st["sha"])
     if not key.try_lock():
         return
@@ -896,13 +910,15 @@ def _cleanup_key(cfg: dict, me: str, kdir: Path, active: set[str], unknown: set)
         except (StepError, json.JSONDecodeError) as exc:
             log(f"cleanup {kdir.name}: lookup failed, retried next tick: {exc}")
             return
+        st["cleanup_checked_at"] = time.time()
         if not (st.get("sandbox_deleted") or delete_sandbox(st.get("sandbox_name", ""))):
+            key.save(st)
             return
         superseded = view["state"] != "OPEN" or view["headRefOid"] != key.sha
         if superseded or not done:
             shutil.rmtree(kdir)
             log(f"cleanup {kdir.name}: removed ({'closed or new commit' if superseded else 'no longer requested'})")
-        elif not st.get("sandbox_deleted"):
+        else:
             st["sandbox_deleted"] = True
             key.save(st)
     finally:

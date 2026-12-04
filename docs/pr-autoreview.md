@@ -15,8 +15,9 @@ scripts/pr-autoreview.py --pr some-org/repo-a#42 --keep-sandboxes   # and leave 
 ```
 
 `--keep-sandboxes` (any mode) never stops or deletes a sandbox. The sandbox and
-the recipe's Claude sessions stay up to question afterwards:
-`sandbox.sh --connect <repo>-pr-<n>-<sha7>`, which the runner logs, then
+the recipe's Claude sessions stay up to question afterwards. To watch them,
+`sandbox.sh --sessions <repo>-pr-<n>-<sha7>` (the runner logs it). To question
+one, `sandbox.sh --connect <repo>-pr-<n>-<sha7>`, then
 `claude --resume <session_id>` with the id from the recipe's output (for the
 canned recipe, `out/01-review.json` in the head's state directory). By id, not
 `claude -c`: the review orchestrator's own agents leave sessions too, and a
@@ -88,7 +89,10 @@ Per tick:
 6. **Cleanup**: state for a PR that closed, moved to a new commit, or stopped
    requesting review is removed, with its sandbox. This is skipped on any tick
    whose search failed or hit the 1000 limit, because "missing from results"
-   means nothing then.
+   means nothing then. A head that dropped out of the search (posting the
+   review clears the request) is looked up at most once an hour
+   (`CLEANUP_EVERY_S`), not every tick: two `gh` calls per head add up when
+   there are many.
 
 `tests/test-pr-autoreview.sh` exercises these against fakes for `gh`,
 `openshell`, `sandbox.sh` and the post command. Its header lists the cases.

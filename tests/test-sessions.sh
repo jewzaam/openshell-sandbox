@@ -6,7 +6,8 @@
 #     hides thinking and replaces loaded skill instructions with a marker
 #   - labels: `main` for /sandbox/source, the repo name for a repo folder
 #   - sort: newest created first by default (first record's timestamp, file
-#     mtime when there is none), --sort updated, --oldest-first
+#     mtime when there is none), oldest first by default, --newest-first,
+#     --sort updated
 #   - with more sessions than rows the list scrolls with the selection, and
 #     s/r keep the selected session
 #   - the TUI starts, selects a session by mouse click (SGR, what xterm
@@ -113,11 +114,11 @@ mk 11111111 2026-01-01T10:00:00.000Z '-1 min'    # oldest created, most recently
 mk 22222222 2026-01-02T10:00:00.000Z '-30 min'
 mk 33333333 2026-01-03T10:00:00.000Z '-20 min'   # newest created
 ids() { python3 -I "$VIEWER" --root "$SORTROOT" --list "$@" | grep -o 'main:[0-9a-f]*' | cut -d: -f2 | paste -sd' '; }
-check "default: newest created first" test "$(ids)" = "33333333 22222222 11111111"
-check "--oldest-first" test "$(ids --oldest-first)" = "11111111 22222222 33333333"
-check "--sort updated: most recent write first" test "$(ids --sort updated)" = "11111111 33333333 22222222"
+check "default: oldest created first" test "$(ids)" = "11111111 22222222 33333333"
+check "--newest-first" test "$(ids --newest-first)" = "33333333 22222222 11111111"
+check "--sort updated --newest-first: most recent write first" test "$(ids --sort updated --newest-first)" = "11111111 33333333 22222222"
 mk 44444444 '' '-10 min'                           # no timestamp: sorted by its file time
-check "no timestamp falls back to file time" test "$(ids)" = "44444444 33333333 22222222 11111111"
+check "no timestamp falls back to file time" test "$(ids --newest-first)" = "44444444 33333333 22222222 11111111"
 
 echo "== many sessions"
 MANY="${TMP}/many"
@@ -157,8 +158,8 @@ ids = re.findall(r"claude --resume ([0-9a-f-]{36})", out.decode(errors="replace"
 print(ids[-1][:8] if ids else "none", "Traceback" in out.decode(errors="replace"))
 PY
 )
-# Newest created first: row 0 is 00000049, 25 down is 00000024.
-check "selection scrolls past the first screen and survives s/r" test "$picked" = "00000024 False"
+# Oldest created first: row 0 is 00000010, 25 down is 00000035.
+check "selection scrolls past the first screen and survives s/r" test "$picked" = "00000035 False"
 
 echo "== resize"
 # Widen by 3 steps (36 -> 48), then click at column 46: inside the list only

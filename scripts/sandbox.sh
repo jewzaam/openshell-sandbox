@@ -126,6 +126,7 @@ DRYRUN=false
 DEBUG=false
 SANDBOX_NAME=""
 CONNECT_NAME=""
+SESSIONS_NAME=""
 HARNESS=""
 DELETE_NAME=""
 RENAME_TO=""
@@ -242,6 +243,9 @@ OPTIONS:
                       unpushed commits) on the host copy only.
     --older-than DAYS With --reap: idle threshold in days (default 30)
     --connect [NAME]  Reconnect to an existing sandbox
+    --sessions [NAME] Open the session viewer (bin/sessions) in an existing sandbox:
+                      every Claude session in it, live. NAME defaults to the
+                      sandbox directory you are in, as for --connect
     --harness NAME    Agent to launch: claude, codex, or opencode. Recorded in
                       manifest.json and reused by later --connect/--recreate.
                       Valid with --create, --connect and --recreate. Omitted,
@@ -2827,6 +2831,14 @@ while [[ $# -gt 0 ]]; do
                 shift
             fi
             ;;
+        --sessions)
+            if [[ $# -ge 2 && "$2" != -* ]]; then
+                SESSIONS_NAME="$2"; shift 2
+            else
+                SESSIONS_NAME="$(infer_sandbox_name)" || { echo "Error: --sessions requires NAME (not in a sandbox directory)" >&2; exit 1; }
+                shift
+            fi
+            ;;
         --delete)
             if [[ $# -ge 2 && "$2" != -* ]]; then
                 DELETE_NAME="$2"; shift 2
@@ -3336,6 +3348,17 @@ elif [[ -n "$DELETE_NAME" ]]; then
     fi
     [[ "$DRYRUN" == true ]] || echo "Deleted ${DELETE_NAME}" >&2
     exit 0
+elif [[ -n "$SESSIONS_NAME" ]]; then
+    # The session viewer instead of an agent: same exec shape as connect_sandbox
+    # (keepalive included), no harness, no dtach. bin/ ships first, as on
+    # --connect, so the sandbox runs this checkout's copy of the viewer.
+    OS_NAME=$(resolve_openshell_name "$SESSIONS_NAME")
+    start_error_sandbox "$OS_NAME" || exit 1
+    run openshell sandbox upload "$OS_NAME" "${GW_FLAG[@]}" "${REPO_ROOT}/bin" /sandbox
+    release_scratch
+    run exec openshell sandbox exec --name "${OS_NAME}" "${GW_FLAG[@]}" \
+        --tty --timeout 0 -- bash -c "(while sleep 30; do printf '\\005' 2>/dev/null; done) & source /sandbox/.bashrc && cd /sandbox/source && /sandbox/bin/sessions"
+    exit $?
 elif [[ -n "$CONNECT_NAME" ]]; then
     OS_NAME=$(resolve_openshell_name "$CONNECT_NAME")
     SANDBOX_DIR="${SANDBOXES_DIR}/${CONNECT_NAME}"
