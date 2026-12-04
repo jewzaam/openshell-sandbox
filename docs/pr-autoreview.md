@@ -7,7 +7,7 @@ commit is reviewed in its own sandbox, which has no GitHub credentials. The
 result is posted from the host.
 
 ```bash
-scripts/pr-autoreview.py                 # loop: one tick every 300s
+scripts/pr-autoreview.py                 # loop: a tick every 300s, and at once when an attempt finishes
 scripts/pr-autoreview.py --once          # one tick; waits for its attempts; exit 1 if detection failed
 scripts/pr-autoreview.py --interval 120 --config ~/other.json
 scripts/pr-autoreview.py --pr some-org/repo-a#42    # one PR now, for testing (or a PR URL)
@@ -86,13 +86,16 @@ Per tick:
 5. **End**: on success the sandbox is deleted. A commit is never reviewed
    twice, so the sandbox has no further use. On failure it is stopped; the retry
    deletes it and builds a fresh one.
-6. **Cleanup**: state for a PR that closed, moved to a new commit, or stopped
-   requesting review is removed, with its sandbox. This is skipped on any tick
-   whose search failed or hit the 1000 limit, because "missing from results"
-   means nothing then. A head that dropped out of the search (posting the
-   review clears the request) is looked up at most once an hour
-   (`CLEANUP_EVERY_S`), not every tick: two `gh` calls per head add up when
-   there are many.
+6. **Cleanup**: state for a PR that closed, merged or moved to a new commit
+   is removed, with its sandbox. That is decided from the PR's own record
+   (`gh pr view`), never from the PR missing from the search: GitHub's
+   search can answer 200 with results left out (`incomplete_results`, which
+   `gh search` does not surface), so absence is not evidence. An open PR on
+   the same commit is never removed; while it is not requested it is simply
+   not worked on, and its sandbox is deleted once it is reviewed. A head that
+   dropped out of the search is looked up at most once an hour
+   (`CLEANUP_EVERY_S`): two `gh` calls per head add up when there are many.
+   No cleanup runs on a tick whose search failed.
 
 `tests/test-pr-autoreview.sh` exercises these against fakes for `gh`,
 `openshell`, `sandbox.sh` and the post command. Its header lists the cases.
@@ -170,7 +173,7 @@ matches a PR wins.
 }
 ```
 
-- `max_parallel`: 1..3, refused above 3. Each review fans out to several
+- `max_parallel`: default 3, any whole number of 1 or more. Each review fans out to several
   Claude processes, so the peak is about `max_parallel × (review --parallel +
   1)`.
 - `related`: cloned beside the PR repo, read-only context. The sandbox's
@@ -225,6 +228,7 @@ at it, and give the post command `--findings {out}/Findings-review-pr-{pr}.json`
 
 Findings are tracked by `content_hash`: ids are reassigned on every render.
 
+
 The review skill reads the base branch from `pr-context.md`, which `sandbox.sh`
 writes. Seen on a real run: the session read `**Base:** devel` there and passed
 `--base devel` itself.
@@ -248,8 +252,11 @@ writes. Seen on a real run: the session read `**Base:** devel` there and passed
 - A process that daemonizes inside a recipe (reparented to init) is not reached
   by the timeout kill.
 - Failures are reported in the runner's stderr and in each `state.json`, with
-  no notification beyond that. Each tick logs one summary line
-  (`tick: N requested, N due, N started`) and why each due head was skipped
-  (running, in backoff until when, no free slot). An exception in a tick, or
-  for one PR, is logged with its traceback or message, and the loop carries
-  on.
+  no notification beyond that. Each tick logs one summary line that counts the routine
+  states rather than a line per PR
+  (`tick: 10 requested: 3 running, 1 started, 3 waiting for a slot, 2 in backoff, 1 done`).
+  Per-PR lines are only for events: an attempt starting, reattaching,
+  posting (with the PR link and the findings by severity, e.g.
+  `(1 critical, 2 suggestion)`), failing or being interrupted, and cleanup
+  removing a head. An exception in a tick, or for one PR, is logged with its
+  traceback or message, and the loop carries on.

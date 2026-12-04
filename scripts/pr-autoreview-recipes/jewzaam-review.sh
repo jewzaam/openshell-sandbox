@@ -35,14 +35,14 @@ clone="/sandbox/source/${repo#*/}"   # sandbox.sh clones to the repo's name
 findings="${clone}/Findings-review-pr-${pr}.json"
 adjudication="${out}/review-adjudication.json"
 
-rm -f "${clone}"/Findings-review-pr-"${pr}"*
-claude -p "/jewzaam-reviews:review ${pr} in repo ${repo}" --output-format json > "${out}/01-review.json"
-[[ -s "$findings" ]] || { echo "review wrote no ${findings}" >&2; exit 1; }
-
 # sandbox.sh writes pr-context.md with "**Base:** <branch>".
 base_branch=$(sed -n 's/^\*\*Base:\*\* *//p' "${clone}/pr-context.md" | head -1)
 [[ -n "$base_branch" ]] || { echo "no **Base:** line in ${clone}/pr-context.md" >&2; exit 1; }
 base=$(git -C "$clone" merge-base "origin/${base_branch}" HEAD)
+
+rm -f "${clone}"/Findings-review-pr-"${pr}"*
+claude -p "/jewzaam-reviews:review ${pr} in repo ${repo}" --output-format json > "${out}/01-review.json"
+[[ -s "$findings" ]] || { echo "review wrote no ${findings}" >&2; exit 1; }
 
 # Quoted heredoc: the prompt holds double quotes and <placeholders> that must
 # reach the model as written.
