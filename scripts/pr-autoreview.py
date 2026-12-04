@@ -797,7 +797,8 @@ def _fill(arg: str, fill: dict) -> str:
 # Tick
 # ---------------------------------------------------------------------------
 
-def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False, counts=None):
+def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False, counts=None,
+             resumed: frozenset = frozenset()):
     """Decide whether this PR's head is due for an attempt.
 
     Returns (key dir name, candidate). The name is None when the head could not
@@ -815,7 +816,8 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False, cou
     entry = matching_entry(cfg, repo)
     key = Key(cfg, repo, pr, view["headRefOid"])
     if not key.try_lock():
-        _tally(counts, "running")
+        if key.dir.name not in resumed:  # resumed ones are counted once, as resumed
+            _tally(counts, "running")
         return key.dir.name, None
     try:
         state = key.load()
@@ -826,7 +828,9 @@ def evaluate(cfg: dict, me: str, repo: str, pr: int, *, force: bool = False, cou
             key.unlock()
             return key.dir.name, None
         if done:
-            _tally(counts, "done")
+            # GitHub still lists the request: a pending draft does not clear
+            # it (submitting does), and a team request may outlive the review.
+            _tally(counts, "awaiting your submit" if done == "PENDING" else "reviewed")
             if state.get("sandbox_name") and not state.get("sandbox_deleted"):
                 state["sandbox_deleted"] = delete_sandbox(state["sandbox_name"])
                 key.save(state)
@@ -958,7 +962,9 @@ def _cleanup_key(cfg: dict, me: str, kdir: Path, active: set[str], unknown: set)
                 key.save(st)
                 return
             shutil.rmtree(kdir)
-            log(f"cleanup {kdir.name}: removed (PR {view['state'].lower()} or moved to a new commit)")
+            why = (f"PR {view['state'].lower()}" if view["state"] != "OPEN"
+                   else f"PR moved to a new commit ({str(view['headRefOid'])[:7]})")
+            log(f"cleanup {kdir.name}: removed ({why})")
             return
         if done and not st.get("sandbox_deleted"):
             st["sandbox_deleted"] = delete_sandbox(st.get("sandbox_name", ""))
@@ -979,10 +985,10 @@ def tick(cfg: dict) -> tuple[list, bool]:
     resumed = resume_in_flight(cfg, me, threads)
     prs, search_ok = search_requested(cfg)
     active, unknown, due = set(resumed), set(), []
-    counts: dict[str, int] = {}
+    counts: dict[str, int] = {"resumed": len(resumed)}
     for repo, pr in prs:
         try:
-            name, candidate = evaluate(cfg, me, repo, pr, counts=counts)
+            name, candidate = evaluate(cfg, me, repo, pr, counts=counts, resumed=frozenset(resumed))
         except Exception as exc:  # noqa: BLE001 - one bad PR must not stop the others
             log(f"{repo}#{pr}: {type(exc).__name__}: {exc}; retried next tick")
             name, candidate = None, None
@@ -993,10 +999,11 @@ def tick(cfg: dict) -> tuple[list, bool]:
         if candidate:
             due.append(candidate)
     start_due(cfg, me, due, threads, counts)
-    counts["started"] = len(threads)
-    parts = [f"{counts[k]} {k}" for k in ("running", "started", "waiting for a slot", "in backoff", "done")
+    counts["started"] = len(threads) - len(resumed)  # new this tick; resumed are counted above
+    parts = [f"{counts[k]} {k}" for k in ("resumed", "running", "started", "waiting for a slot",
+                                          "in backoff", "awaiting your submit", "reviewed")
              if counts.get(k)]
-    log(f"tick: {len(prs)} requested" + (f": {', '.join(parts)}" if parts else "")
+    log(f"tick: {len(prs)} PRs" + (f": {', '.join(parts)}" if parts else "")
         + ("" if search_ok else "; search incomplete (cleanup skipped)"))
     if search_ok:
         cleanup(cfg, me, active, unknown)

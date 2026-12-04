@@ -6,11 +6,18 @@
 #   pr-autoreview-tui.py [--config PATH | --state-dir DIR]   # TUI
 #   pr-autoreview-tui.py ... --dump                          # print the table and exit
 #
-# Read-only and independent of the runner: it reads <state_dir>/*/state.json
-# and lists out/, and never writes, locks or deletes. Restart or change it
-# while reviews run. "Running" is read from /proc/locks (is the head's `lock`
-# file held?), not by trying the lock: taking it even briefly could make a
-# runner tick skip that head. Linux only, like the runner.
+# Independent of the runner: restart or change it while reviews run. Watching
+# is read-only: it reads <state_dir>/*/state.json and lists out/. "Running" is
+# read from /proc/locks (is the head's `lock` file held?), not by trying the
+# lock: taking it even briefly could make a runner tick skip that head. Linux
+# only, like the runner.
+#
+# Two repair actions change things, each only on an explicit key plus `y` to
+# confirm, and both refuse a head whose attempt is running (its lock is held):
+#   d  delete the head's sandbox (sandbox.sh --delete <name>)
+#   x  delete the head's state directory; takes the head's lock first, so it
+#      never removes state a runner is using, and warns if the sandbox still
+#      exists (it would no longer be tracked: d first)
 #
 # Left: one row per PR head, newest activity first. Right: the selected head's
 # state, its last error in full, the files in out/, the review session id (for
@@ -18,16 +25,20 @@
 #
 # Built for many heads (dozens a day): the list scrolls, `s` cycles the sort
 # (activity: running first then newest; status: running, failed, waiting,
-# draft, posted; pr: repo and number), `d` hides posted and draft heads.
+# draft, posted; pr: repo and number), `h` hides posted and draft heads.
 #
 # Keys: click or ↑/↓ (j/k) select, PgUp/PgDn/Home/End move through the list,
 # the wheel scrolls the pane it is over, J/K scroll the detail, s sort,
-# d hide done, q quit (prints the selected head). Refreshes every 2s.
+# h hide done, d delete sandbox, x delete state, q quit (prints the selected
+# head). Refreshes every 2s.
 
 import argparse
 import curses
+import fcntl
 import json
 import os
+import shutil
+import subprocess
 import sys
 import textwrap
 import time
@@ -36,6 +47,8 @@ from pathlib import Path
 DEFAULT_CONFIG = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
                   / "pr-autoreview" / "config.json")
 LEFT_W = 52
+SANDBOX_SH = Path(__file__).resolve().parent / "sandbox.sh"
+SANDBOXES_DIR = Path.home() / "sandboxes"
 REFRESH_MS = 2000
 
 
@@ -181,6 +194,7 @@ def tui(stdscr, state_dir: Path, sort: str):
     stdscr.timeout(REFRESH_MS)
     sorts = list(SORTS)
     selected, scroll, top, hide_done, name = None, 0, 0, False, ""
+    pending, notice = None, ""  # (action, head dir, prompt) awaiting y; last action's result
     while True:
         heads = load(state_dir, sort, hide_done)
         height, width = stdscr.getmaxyx()
@@ -215,13 +229,37 @@ def tui(stdscr, state_dir: Path, sort: str):
         count = {m: sum(h.mark == m for h in heads) for m in "> x . +"}
         status = (f" {idx + 1 if heads else 0}/{len(heads)}  running {count['>']}  failed {count['x']}  "
                   f"waiting {count['.']}  done {count['+']}{' (hidden)' if hide_done else ''}  "
-                  f"sort:{sort}   s sort  d hide done  q quit")
+                  f"sort:{sort}   s sort  h hide done  d del sandbox  x del state  q quit")
+        if pending:
+            status = " " + pending[2]
+        elif notice:
+            status = " " + notice
         stdscr.addnstr(height - 1, 0, status.ljust(width - 1), width - 1, curses.A_REVERSE)
         stdscr.refresh()
 
         key = stdscr.getch()
+        if key == -1:
+            continue  # refresh tick: keep any prompt or notice on screen
+        if pending:
+            action, target, _ = pending
+            pending, notice = None, "cancelled"
+            head = next((h for h in heads if h.dir == target), None)
+            if key == ord("y") and head is not None:
+                stdscr.addnstr(height - 1, 0, " working...".ljust(width - 1), width - 1, curses.A_REVERSE)
+                stdscr.refresh()
+                notice = delete_sandbox_of(head) if action == "d" else delete_state_of(head)
+            continue
+        notice = ""
         if key in (ord("q"), 27):
             return name
+        if key in (ord("d"), ord("x")) and current is not None:
+            prompt = confirm_text(chr(key), current)
+            if prompt is None:
+                notice = (f"{current.name}: attempt running; nothing deleted" if current.running
+                          else f"{current.name}: no sandbox to delete")
+            else:
+                pending = (chr(key), current.dir, prompt)
+            continue
         move = {curses.KEY_UP: -1, ord("k"): -1, curses.KEY_DOWN: 1, ord("j"): 1,
                 curses.KEY_PPAGE: -list_h, curses.KEY_NPAGE: list_h,
                 curses.KEY_HOME: -len(dirs), curses.KEY_END: len(dirs)}
@@ -233,7 +271,7 @@ def tui(stdscr, state_dir: Path, sort: str):
             scroll += list_h
         elif key == ord("s"):
             sort = sorts[(sorts.index(sort) + 1) % len(sorts)]
-        elif key == ord("d"):
+        elif key == ord("h"):
             hide_done = not hide_done
         elif key == curses.KEY_MOUSE:
             try:
@@ -251,13 +289,68 @@ def tui(stdscr, state_dir: Path, sort: str):
                 selected, scroll = dirs[top + y], 0
 
 
+def _sandbox_of(head) -> str:
+    name = head.state.get("sandbox_name") or ""
+    return name if name and (SANDBOXES_DIR / name / "manifest.json").is_file() else ""
+
+
+def confirm_text(action: str, head) -> str | None:
+    """The y/N prompt for an action on head, or None with no prompt needed."""
+    if head.running:
+        return None
+    sandbox = _sandbox_of(head)
+    in_flight = head.state.get("phase") == "running"
+    if action == "d":
+        if not sandbox:
+            return None
+        warn = " (its review is in flight: this kills it)" if in_flight else ""
+        return f"delete sandbox {sandbox}{warn}? y/N"
+    warn = []
+    if sandbox:
+        warn.append(f"sandbox {sandbox} would no longer be tracked (d first)")
+    if in_flight:
+        warn.append("its in-flight review could not be resumed")
+    return f"delete state for {head.name}{'; ' + '; '.join(warn) if warn else ''}? y/N"
+
+
+def delete_sandbox_of(head) -> str:
+    if head.running:
+        return f"{head.name}: attempt running; not deleting its sandbox"
+    sandbox = _sandbox_of(head)
+    if not sandbox:
+        return f"{head.name}: no sandbox to delete"
+    res = subprocess.run([str(SANDBOX_SH), "--delete", sandbox], stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True)
+    if res.returncode != 0:
+        tail = (res.stderr or res.stdout).strip().splitlines()[-1:] or [""]
+        return f"delete {sandbox} failed (exit {res.returncode}): {tail[0]}"
+    return f"deleted sandbox {sandbox}"
+
+
+def delete_state_of(head) -> str:
+    """Remove the head's state directory, holding its lock so no runner is in it."""
+    try:
+        fd = os.open(head.dir / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        return f"{head.name}: cannot open lock: {exc}"
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return f"{head.name}: attempt running; not deleting its state"
+        shutil.rmtree(head.dir)
+        return f"deleted state for {head.name}"
+    finally:
+        os.close(fd)
+
+
 def state_dir_from(config: Path) -> Path:
     cfg = json.loads(config.read_text(encoding="utf-8"))
     return Path(os.path.expanduser(cfg.get("state_dir", "~/.local/state/pr-autoreview")))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Watch pr-autoreview's state (read-only).")
+    parser = argparse.ArgumentParser(description="Watch pr-autoreview's state; d/x repair a head.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--state-dir", type=Path, help="read this state directory instead of the config's")
     parser.add_argument("--dump", action="store_true", help="print every head and its detail, then exit")
