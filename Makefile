@@ -14,7 +14,7 @@ MANAGED_SETTINGS_STAGE = .tmp-managed-settings.json
 
 # scode has no extension; the agent shims are extensionless too. config/bashrc
 # is a sourced fragment, not a script, and is left out.
-SHELL_SOURCES ?= $(wildcard bin/*.sh fetchsvc/*.sh scripts/*.sh scripts/explore/*.sh tests/*.sh) \
+SHELL_SOURCES ?= $(wildcard bin/*.sh fetchsvc/*.sh scripts/*.sh scripts/explore/*.sh scripts/pr-autoreview-recipes/*.sh tests/*.sh) \
     bin/claude bin/codex bin/opencode scripts/scode
 TEST_SCRIPTS ?= $(wildcard tests/test-*.sh)
 

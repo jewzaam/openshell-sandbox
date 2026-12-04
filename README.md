@@ -9,6 +9,7 @@ SDLC skill access. Podman-based, rootless.
 
 - **[Environment variables](docs/environment-variables.md)** — how a variable reaches a sandbox process
 - **[Fetch service](docs/fetch-service.md)** — outbound fetch service for sessions inside a sandbox
+- **[PR auto-review](docs/pr-autoreview.md)** — review PRs that request your review, each in its own sandbox
 - **[Troubleshooting](docs/troubleshooting.md)** — known issues, triage steps, policy reference
 - **[Configuration model (draft)](docs/configuration-model.md)** — proposal only; not implemented
 
@@ -32,6 +33,7 @@ SDLC skill access. Podman-based, rootless.
 - Clones repos on host (SSH works), uploads to sandbox for private repo support
 - Uploads `~/.claude/` config with symlinks resolved (skills, plugins, settings)
 - `/sandbox/bin/` on PATH for arbitrary user scripts
+- `sessions` (in `/sandbox/bin`; also runs on the host as `bin/sessions`): live TUI of every Claude session under `~/.claude/projects` (or `$CLAUDE_CONFIG_DIR`), clickable; text, tool calls and results; newest created first, `s` toggles last updated, `r` reverses
 
 ## Installation
 
@@ -210,12 +212,15 @@ and `.profile` in the sandbox's `manifest.json`.
 │   ├── scode                   # VS Code launcher for sandboxes
 │   ├── mint-sandbox-token.py   # Re-mint a single sandbox JWT
 │   ├── mint-sandbox-tokens.sh  # Re-mint all errored sandbox JWTs
+│   ├── pr-autoreview.py        # Review PRs requesting your review, one sandbox each
+│   ├── pr-autoreview-tui.py    # Read-only live view of pr-autoreview's state
 │   └── reset-rootless-netns.sh # Reset rootless podman networking
 ├── tests/                  # Shell self-checks (make test-unit)
 └── docs/
     ├── configuration-model.md  # Draft proposal, not implemented
     ├── environment-variables.md # How a variable reaches a sandbox process
     ├── fetch-service.md      # Fetch service, for sessions inside a sandbox
+    ├── pr-autoreview.md      # PR auto-review runner
     └── troubleshooting.md    # Known issues and fixes
 ```
 
