@@ -34,12 +34,16 @@ malformed argument.
 To watch it, run `scripts/pr-autoreview-tui.py` in another terminal: one row per
 PR head (running, posted, draft awaiting submit, retry scheduled, waiting), and
 for the selected one its full last error, `out/` files, review session id and
-sandbox. It only reads the state directory (running is read from
+sandbox. Watching only reads the state directory (running is read from
 `/proc/locks`, never by taking a lock), so it can be changed or restarted while
 reviews run. Built for many heads: the list scrolls (↑/↓, PgUp/PgDn,
-Home/End, wheel), `s` cycles the sort (activity, status, PR), `d` hides posted
+Home/End, wheel), `s` cycles the sort (activity, status, PR), `h` hides posted
 and draft heads, and the status bar counts running, failed, waiting and done.
-`--dump` prints the same as text. `tests/test-pr-autoreview-tui.sh`.
+Two repair keys act on the selected head, each only after `y` to confirm, and
+neither on a head whose attempt is running: `d` deletes its sandbox
+(`sandbox.sh --delete`), `x` deletes its state directory (under the head's
+lock, with a warning if the sandbox still exists and would be left
+untracked). `--dump` prints the same as text. `tests/test-pr-autoreview-tui.sh`.
 
 Run it in a terminal you leave open. It does not start itself after a
 reboot. Nothing is lost while it is down: the next start picks up where the
@@ -254,7 +258,12 @@ writes. Seen on a real run: the session read `**Base:** devel` there and passed
 - Failures are reported in the runner's stderr and in each `state.json`, with
   no notification beyond that. Each tick logs one summary line that counts the routine
   states rather than a line per PR
-  (`tick: 10 requested: 3 running, 1 started, 3 waiting for a slot, 2 in backoff, 1 done`).
+  (`tick: 10 PRs: 2 resumed, 1 running, 1 started, 3 waiting for a slot, 2 in backoff, 1 awaiting your submit`;
+  PRs are what the search returned this tick, `resumed` are reviews reattached at
+  start-up, `started` are new this tick. `awaiting your submit` is your pending
+  draft, which keeps the request open until you submit it; `reviewed` is a
+  submitted review whose request GitHub still lists, e.g. a team's).
+  Heads in backoff do not hold a slot: only running attempts do.
   Per-PR lines are only for events: an attempt starting, reattaching,
   posting (with the PR link and the findings by severity, e.g.
   `(1 critical, 2 suggestion)`), failing or being interrupted, and cleanup

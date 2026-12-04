@@ -11,6 +11,8 @@
 #   - a duplicate is applied only when its canonical finding is kept
 #   - findings with no verdict are reported, kept
 #   - verify: a removed hash still rendered fails the step
+#   - with no stage directory (RERENDER "-"), removals edit the findings json
+#     itself, and a cited path given absolute is resolved against the clone
 #
 # Run: tests/test-pr-autoreview-recipe.sh
 
@@ -110,7 +112,7 @@ PY
 mk_orch "${TMP}/orch.py"
 cp -a "$CLONE" "${TMP}/clone-pristine"
 
-if (cd "$TMP" && python3 -I "$APPLY" "$CLONE" 7 "$BASE" "${TMP}/adjudication.json" "${TMP}/orch.py" "${TMP}/report.json" \
+if (cd "$TMP" && python3 -I "$APPLY" "$CLONE" "${CLONE}/Findings-review-pr-7.json" "$BASE" "${TMP}/adjudication.json" "${TMP}/orch.py" "${TMP}/report.json" \
     > "${TMP}/apply.out" 2>&1); then rc=0; else rc=$?; fi
 report() { python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))[sys.argv[2]]))' "${TMP}/report.json" "$1"; }
 removed=$(python3 -c 'import json,sys; print(" ".join(sorted(r["content_hash"] for r in json.load(open(sys.argv[1]))["removed"])))' "${TMP}/report.json")
@@ -131,10 +133,38 @@ check "finding_removed issues recorded" test "$(python3 -c 'import json,sys; pri
 echo "== verify"
 rm -rf "$CLONE" && cp -a "${TMP}/clone-pristine" "$CLONE"
 mk_orch "${TMP}/orch-broken.py" broken
-if (cd "$TMP" && python3 -I "$APPLY" "$CLONE" 7 "$BASE" "${TMP}/adjudication.json" "${TMP}/orch-broken.py" "${TMP}/report.json" \
+if (cd "$TMP" && python3 -I "$APPLY" "$CLONE" "${CLONE}/Findings-review-pr-7.json" "$BASE" "${TMP}/adjudication.json" "${TMP}/orch-broken.py" "${TMP}/report.json" \
     > "${TMP}/apply.out" 2>&1); then rc=0; else rc=$?; fi
 check "a removed finding still rendered fails the step" test "$rc" = 1
 check "and names it" grep -q "FAIL h_pre removed but still rendered" "${TMP}/apply.out"
+
+echo "== no stage directory: the findings json is edited in place"
+rm -rf "$CLONE" && cp -a "${TMP}/clone-pristine" "$CLONE"
+rm -rf "${CLONE}/.tmp-review"
+python3 - "${TMP}/adjudication.json" "$CLONE" <<'PY'
+import json, sys
+adj = json.load(open(sys.argv[1]))
+for v in adj["verdicts"]:
+    if v["content_hash"] == "h_pre":   # a skill citing absolute paths
+        v["base_evidence"]["path"] = sys.argv[2] + "/a.py"
+json.dump(adj, open(sys.argv[1] + ".abs", "w"))
+PY
+python3 - "${CLONE}/Findings-review-pr-7.json" "$CLONE" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+for f in doc["findings"]:
+    if f["content_hash"] == "h_pre":
+        f["locations"][0]["path"] = sys.argv[2] + "/a.py"
+json.dump(doc, open(sys.argv[1], "w"))
+PY
+if (cd "$TMP" && python3 -I "$APPLY" "$CLONE" "${CLONE}/Findings-review-pr-7.json" "$BASE" "${TMP}/adjudication.json.abs" - "${TMP}/report.json" \
+    > "${TMP}/apply.out" 2>&1); then rc=0; else rc=$?; fi
+left=$(python3 -c 'import json,sys; print(sorted(f["content_hash"] for f in json.load(open(sys.argv[1]))["findings"]))' "${CLONE}/Findings-review-pr-7.json")
+check "exit 0, verify PASS" test "$rc $(report verify)" = '0 "PASS"'
+check "removed from the json; refused ones kept" test "$left" = "['h_canon', 'h_fake', 'h_none', 'h_outside', 'h_path', 'h_sugg']"
+check "absolute cited path resolved against the clone" grep -q '"h_pre"' "${TMP}/report.json"
+check "finding_removed issues in the json" test "$(python3 -c 'import json,sys; print(len([i for i in json.load(open(sys.argv[1])).get("issues", []) if i["kind"]=="finding_removed"]))' "${CLONE}/Findings-review-pr-7.json")" = 2
+check "no re-render needed or attempted" test ! -e "${CLONE}/.tmp-review"
 
 if (( fail )); then cat "${TMP}/apply.out"; exit 1; fi
 echo "All pr-autoreview-recipe checks passed"

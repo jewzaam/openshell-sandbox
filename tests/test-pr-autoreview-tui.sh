@@ -6,11 +6,13 @@
 #     from /proc/locks), posted, draft awaiting submit, retry scheduled, post
 #     failed, waiting, unreadable state
 #   - detail: full last error, review session id, sandbox connect hint
-#   - read-only: the state directory is byte-for-byte unchanged afterwards,
-#     and a held lock stays held by its owner
+#   - watching is read-only: the state directory is byte-for-byte unchanged
+#     afterwards, and a held lock stays held by its owner
 #   - the TUI starts and quits cleanly
 #   - sort by status; with 200 heads the list scrolls (End, PgDn), a click on
-#     a scrolled list selects the row shown, and d hides posted/draft heads
+#     a scrolled list selects the row shown, and h hides posted/draft heads
+#   - repair: d deletes a head's sandbox and x its state, each only after y,
+#     neither on a head whose attempt is running
 #
 # Run: tests/test-pr-autoreview-tui.sh
 
@@ -170,7 +172,66 @@ PY
 check "End reaches the last of 200" test "$(drive end)" = 299
 check "PgDn moves one page" test "$(drive home pgdn)" = 119
 check "click on a scrolled list picks the row shown" test "$(drive end click2)" = 282
-check "d hides done heads" test "$(drive d end)" = 298
+check "h hides done heads" test "$(drive h end)" = 298
+
+echo "== repair: d deletes a sandbox, x deletes state, both confirmed, never while running"
+# A copy beside a fake sandbox.sh, so --delete never reaches the real one.
+mkdir -p "${TMP}/scripts"
+cp "$VIEWER" "${TMP}/scripts/"
+cat > "${TMP}/scripts/sandbox.sh" <<'FAKE'
+#!/bin/bash
+echo "sandbox.sh $*" >> "${HOME}/sandbox-calls.log"
+[[ "$1" == --delete ]] && rm -rf "${HOME:?}/sandboxes/$2"
+FAKE
+chmod +x "${TMP}/scripts/sandbox.sh"
+R="${TMP}/repair"
+rhead() { # rhead PR SANDBOX
+    mkdir -p "${R}/org_repo_$1_${SHA}"
+    : > "${R}/org_repo_$1_${SHA}/lock"
+    echo "{\"repo\":\"org/repo\",\"pr\":$1,\"sha\":\"${SHA}\",\"attempts\":0,\"sandbox_name\":\"$2\"}" > "${R}/org_repo_$1_${SHA}/state.json"
+    if [[ -n "$2" ]]; then
+        mkdir -p "${HOME}/sandboxes/$2"
+        echo '{}' > "${HOME}/sandboxes/$2/manifest.json"
+    fi
+}
+rhead 1 sb-one
+rhead 2 ""
+rhead 3 ""
+rhead 4 sb-four
+flock -o "${R}/org_repo_3_${SHA}/lock" sleep 30 &
+held=$!
+sleep 0.5
+python3 -I - "${TMP}/scripts/pr-autoreview-tui.py" "$R" <<'PY'
+import os, pty, select, sys, time
+viewer, state = sys.argv[1], sys.argv[2]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ.update(TERM="xterm-256color", LINES="20", COLUMNS="120")
+    os.execvp("python3", ["python3", viewer, "--state-dir", state, "--sort", "pr"])
+def drain(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                os.read(fd, 65536)
+            except OSError:
+                return
+drain(2)
+# PR1: d,y. PR2: x,y (list becomes 1,3,4; selection resets to PR1). PR3 (locked): x. PR4: d,n.
+for key in (b"d", b"y", b"j", b"x", b"y", b"j", b"x", b"j", b"d", b"n", b"q"):
+    os.write(fd, key)
+    drain(0.6)
+os.waitpid(pid, 0)
+PY
+kill "$held" 2>/dev/null || true
+wait "$held" 2>/dev/null || true
+check "d + y: sandbox deleted through sandbox.sh --delete" grep -qx "sandbox.sh --delete sb-one" "${HOME}/sandbox-calls.log"
+check "d + y: and gone" test ! -d "${HOME}/sandboxes/sb-one"
+check "d + y: its state kept" test -d "${R}/org_repo_1_${SHA}"
+check "x + y: state deleted" test ! -d "${R}/org_repo_2_${SHA}"
+check "x on a running head: refused, state kept" test -d "${R}/org_repo_3_${SHA}"
+check "d + n: cancelled, sandbox kept" test -d "${HOME}/sandboxes/sb-four"
+check "only the confirmed delete reached sandbox.sh" test "$(wc -l < "${HOME}/sandbox-calls.log")" = 1
 
 if (( fail )); then echo "$out"; exit 1; fi
 echo "All pr-autoreview-tui checks passed"

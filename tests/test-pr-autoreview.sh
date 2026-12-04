@@ -300,7 +300,7 @@ check "error omits the recipe body" bash -c '! grep -q "echo review" "$1"' _ "${
 tick
 check "backoff holds the retry" test "$(count sandbox.log 'ensure repo-pr-8')" = 1
 check "routine skips are counted, not logged per PR" bash -c '! grep -q "org/repo#8: skip" "$1"' _ "${TMP}/runner.log"
-check "tick summary counts them" grep -q "tick: 2 requested: 1 in backoff, 1 done" "${TMP}/runner.log"
+check "tick summary counts them" grep -q "tick: 2 PRs: 1 in backoff, 1 reviewed" "${TMP}/runner.log"
 
 echo "== changed recipe resets backoff"
 rm "$F/recipe_rc"
@@ -423,6 +423,7 @@ check "--once exits 1 when detection failed" test "$rc" = 1
 rm "$F/search.fail"
 tick
 check "closed PR retired" test ! -d "$K7"
+check "with the reason" grep -q "cleanup org_repo_7_${SHA}: removed (PR closed)" "${TMP}/runner.log"
 
 echo "== escaping output archive is refused"
 python3 - "$F/out.tar" <<'PY'
@@ -515,8 +516,12 @@ rm "$F/container_phase"
 check "sandbox phase Error: still waits" test "$(count sandbox.log 'ensure repo-pr-82')" = 1
 rm "$F/recipe_running"
 echo 0 > "$F/remote/rc"
+search 82                       # still requested: must count once, as resumed
 tick
 check "then reattaches and posts" test "$(state "${K82}/state.json" phase)" = posted
+check "a resumed head in the search counts once, as resumed" \
+    grep -qx ".* tick: 1 PRs: 1 resumed" "${TMP}/runner.log"
+search
 
 echo "== the in-sandbox scripts, run for real"
 REM="${TMP}/remote-root"
@@ -606,6 +611,10 @@ check "logged as a draft awaiting submit, with the PR link" \
 check "PR link saved in state" test "$(state "${STATE}/org_repo_32_${SHA}/state.json" pr_url)" = "https://github.com/org/repo/pull/32"
 python3 -I "$RUNNER" --config "$CFG" --pr org/repo#32 2>>"${TMP}/runner.log" || true
 check "no second post" test "$(count post.log 'post 32 ')" = 1
+search 32
+tick
+check "a draft still listed counts as awaiting your submit" grep -q "tick: 1 PRs: 1 awaiting your submit" "${TMP}/runner.log"
+search
 
 echo "== --pr runs one PR now"
 search                       # not requested: --pr does not search
@@ -687,7 +696,7 @@ wait 2>/dev/null || true
 check "three ticks ran" test "$(grep -c " tick: " "${TMP}/keep-loop.log")" -ge 3
 check "no per-PR lines for a kept sandbox or a done head" \
     bash -c '! grep -qE "repo-pr-40-abcdef0: kept|org/repo#40: done" "$1"' _ "${TMP}/keep-loop.log"
-check "the tick line counts the done head" grep -q "tick: 1 requested: 1 done" "${TMP}/keep-loop.log"
+check "the tick line counts the reviewed head" grep -q "tick: 1 PRs: 1 reviewed" "${TMP}/keep-loop.log"
 search
 
 echo "== a finished attempt wakes the loop: the free slot is filled at once"

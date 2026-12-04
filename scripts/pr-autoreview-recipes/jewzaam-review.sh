@@ -40,10 +40,6 @@ base_branch=$(sed -n 's/^\*\*Base:\*\* *//p' "${clone}/pr-context.md" | head -1)
 [[ -n "$base_branch" ]] || { echo "no **Base:** line in ${clone}/pr-context.md" >&2; exit 1; }
 base=$(git -C "$clone" merge-base "origin/${base_branch}" HEAD)
 
-rm -f "${clone}"/Findings-review-pr-"${pr}"*
-claude -p "/jewzaam-reviews:review ${pr} in repo ${repo}" --output-format json > "${out}/01-review.json"
-[[ -s "$findings" ]] || { echo "review wrote no ${findings}" >&2; exit 1; }
-
 # Quoted heredoc: the prompt holds double quotes and <placeholders> that must
 # reach the model as written.
 adjudicate_prompt=$(cat <<'PROMPT'
@@ -69,24 +65,31 @@ Write the verdict file (path below) as JSON, exactly this shape:
 base_evidence is mandatory for a remove that is not a duplicate; its path must be one of the finding's cited paths, and its quote one line copied exactly. diff_evidence is mandatory for keep. Do not edit any other file. Then print a table: id | title | content_hash | verdict | reason. Flag any validator decision that contradicts another under this rule.
 PROMPT
 )
-claude -p "${adjudicate_prompt}
+# Adjudicate the critical and important findings in FINDINGS, then apply the
+# removals whose evidence checks. RERENDER is the jewzaam-reviews orchestrator
+# (removals go through its stage files and --rerender), or "-" to edit FINDINGS
+# itself (findings from a skill with no stage directory).
+adjudicate_and_apply() {
+    local findings_file="$1" rerender="$2"
+    claude -p "${adjudicate_prompt}
 
-Findings file: ${findings}
+Repository (cited paths are relative to it; run git there): ${clone}
+Findings file: ${findings_file}
 Merge base: ${base}
 Write the verdict file to: ${adjudication}" --output-format json > "${out}/02-adjudicate.json"
-[[ -s "$adjudication" ]] || { echo "adjudication wrote no ${adjudication}" >&2; exit 1; }
-
-orch="$(jq -r '.plugins["jewzaam-reviews@jewzaam-reviews-marketplace"][0].installPath' \
-    /sandbox/.claude/plugins/installed_plugins.json)/orchestrator/cli.py"
-
-# APPLY-BEGIN (tests/test-pr-autoreview-recipe.sh runs this block on its own)
-python3 - "$clone" "$pr" "$base" "$adjudication" "$orch" "${out}/03-apply.json" <<'PY'
+    [[ -s "$adjudication" ]] || { echo "adjudication wrote no ${adjudication}" >&2; exit 1; }
+    # APPLY-BEGIN (tests/test-pr-autoreview-recipe.sh runs this block on its own)
+python3 - "$clone" "$findings_file" "$base" "$adjudication" "$rerender" "${out}/03-apply.json" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
-clone, pr, base, adj_path, orch, report_path = sys.argv[1:7]
-clone = Path(clone)
-rendered = clone / f"Findings-review-pr-{pr}.json"
+clone, rendered, base, adj_path, rerender, report_path = sys.argv[1:7]
+clone, rendered = Path(clone), Path(rendered)
+# rerender: the jewzaam-reviews orchestrator, whose stage files are the source
+# of the rendered findings; "-" for findings with no stage directory, edited
+# in place (post-review.py posts the findings in the json, taking each one's
+# text from the .md by id, so dropping a finding from the json drops its post).
+staged = rerender != "-"
 stage = clone / ".tmp-review" / "20-findings"
 
 doc = json.loads(rendered.read_text(encoding="utf-8"))
@@ -106,6 +109,16 @@ def head_range(path, rng):
     return lines[int(start) - 1:int(end or start)]
 
 
+def _rel(path):
+    """A cited path, relative to the clone (a skill may cite it absolute)."""
+    if path and Path(path).is_absolute():
+        try:
+            return str(Path(path).relative_to(clone))
+        except ValueError:
+            return path
+    return path
+
+
 def check(h, v):
     """None when the removal's evidence holds, else why not."""
     if h not in findings:
@@ -119,10 +132,10 @@ def check(h, v):
             return f"duplicate of {canon}, which is itself removed"
         return None
     ev = v.get("base_evidence") or {}
-    path, wanted = ev.get("path"), quote_lines(ev.get("quote"))
+    path, wanted = _rel(ev.get("path")), quote_lines(ev.get("quote"))
     if not path or not wanted:
         return "no base_evidence quote"
-    cited = [loc for loc in findings[h]["locations"] if loc.get("path") == path]
+    cited = [loc for loc in findings[h]["locations"] if _rel(loc.get("path")) == path]
     if not cited:
         return f"evidence path {path} is not one of the finding's cited paths"
     try:
@@ -144,26 +157,33 @@ def check(h, v):
 
 applied, failed = [], []
 envelope_path = stage / "_envelope.json"
-envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
+envelope = json.loads(envelope_path.read_text(encoding="utf-8")) if staged else doc
 for h, v in removes.items():
     why = check(h, v)
     stage_file = stage / f"{h}.json"
-    if why is None and not stage_file.is_file():
+    if why is None and staged and not stage_file.is_file():
         why = f"no stage file {stage_file}"
     if why:
         failed.append({"content_hash": h, "id": v.get("id"), "why": why})
         print(f"EVIDENCE FAILED {h}: {why} (finding kept)")
         continue
     f = findings[h]
-    stage_file.unlink()
+    if staged:
+        stage_file.unlink()
     envelope.setdefault("issues", []).append({
         "severity": "warning", "kind": "finding_removed", "source_component": "rewrite",
         "message": f"{f['id']} \"{f['title']}\" removed: {str(v.get('reason') or '').strip()}",
     })
     applied.append({"content_hash": h, "id": f["id"], "title": f["title"], "reason": v.get("reason")})
-envelope_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
-
-subprocess.run([sys.executable, orch, "--rerender"], cwd=clone, check=True)
+if staged:
+    envelope_path.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
+    subprocess.run([sys.executable, rerender, "--rerender"], cwd=clone, check=True)
+else:
+    removed = {a["content_hash"] for a in applied}
+    doc["findings"] = [f for f in doc["findings"] if f["content_hash"] not in removed]
+    tmp = rendered.with_name(rendered.name + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(rendered)
 
 after = {f["content_hash"] for f in json.loads(rendered.read_text(encoding="utf-8"))["findings"]}
 removed_hashes = {a["content_hash"] for a in applied}
@@ -178,6 +198,16 @@ for p in problems:
     print(f"FAIL {p}", file=sys.stderr)
 sys.exit(1 if problems else 0)
 PY
-# APPLY-END
+    # APPLY-END
+}
+
+rm -f "${clone}"/Findings-review-pr-"${pr}"*
+claude -p "/jewzaam-reviews:review ${pr} in repo ${repo}" --output-format json > "${out}/01-review.json"
+[[ -s "$findings" ]] || { echo "review wrote no ${findings}" >&2; exit 1; }
+
+
+orch="$(jq -r '.plugins["jewzaam-reviews@jewzaam-reviews-marketplace"][0].installPath' \
+    /sandbox/.claude/plugins/installed_plugins.json)/orchestrator/cli.py"
+adjudicate_and_apply "$findings" "$orch"
 
 cp "${clone}"/Findings-review-pr-"${pr}"* "${out}/"
