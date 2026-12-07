@@ -251,8 +251,7 @@ writes. Seen on a real run: the session read `**Base:** devel` there and passed
 - The PR is cloned over SSH (`git@github.com:`), as `sandbox.sh` does
   everywhere else.
 - A `work` sandbox create runs `gws auth login` when the gws credentials have
-  expired. With no terminal that cannot complete. The attempt fails (or times
-  out), and `last_error` says so.
+  expired. With no terminal that cannot complete; the failure only warns and the create continues without gws credentials.
 - A process that daemonizes inside a recipe (reparented to init) is not reached
   by the timeout kill.
 - Failures are reported in the runner's stderr and in each `state.json`, with
