@@ -18,7 +18,7 @@ chmod +x "${TMP}/bin/gws"
 export PATH="${TMP}/bin:${PATH}" HOME="${TMP}/home"
 mkdir -p "$HOME"
 
-GWS_SANDBOX_SCOPES=x
+export GWS_SANDBOX_SCOPES=x # read by the sourced ensure_gws_creds
 # shellcheck disable=SC1090
 source <(sed -n '/^ensure_gws_creds() {/,/^}/p' "${REPO_ROOT}/scripts/sandbox.sh")
 
