@@ -294,29 +294,31 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Ensure gws sandbox credentials are valid (interactive — may open browser)
+# Ensure gws sandbox credentials are valid (interactive — may open browser).
+# Best effort: gws is rarely used inside a sandbox, so a failed login or status
+# check warns and the create/refresh/connect carries on without it.
 # ---------------------------------------------------------------------------
 
 ensure_gws_creds() {
     command -v gws &>/dev/null || return 0
-    local gws_dir="${HOME}/.config/gws/sandbox"
+    local gws_dir="${HOME}/.config/gws/sandbox" valid=false
     if [[ -f "${gws_dir}/credentials.enc" ]]; then
-        local valid
-        valid=$(GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$gws_dir" gws auth status 2>/dev/null | jq -r '.token_valid // false')
+        valid=$(GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$gws_dir" gws auth status 2>/dev/null | jq -r '.token_valid // false') || valid=false
         if [[ "$valid" == "true" ]]; then
             echo "gws sandbox credentials valid" >&2
-        else
-            echo "gws sandbox credentials expired, re-authenticating..." >&2
-            GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$gws_dir" gws auth login --scopes "$GWS_SANDBOX_SCOPES"
+            return 0
         fi
+        echo "gws sandbox credentials expired, re-authenticating..." >&2
     else
         echo "gws sandbox credentials not found, authenticating (readonly)..." >&2
-        mkdir -p "$gws_dir"
+        mkdir -p "$gws_dir" || return 0
         if [[ -f "${HOME}/.config/gws/client_secret.json" ]]; then
-            cp "${HOME}/.config/gws/client_secret.json" "${gws_dir}/"
+            cp "${HOME}/.config/gws/client_secret.json" "${gws_dir}/" || true
         fi
-        GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$gws_dir" gws auth login --scopes "$GWS_SANDBOX_SCOPES"
     fi
+    GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$gws_dir" gws auth login --scopes "$GWS_SANDBOX_SCOPES" ||
+        echo "⚠ gws authentication failed; continuing without gws credentials (re-run sandbox.sh --refresh to retry)" >&2
+    return 0
 }
 
 # ---------------------------------------------------------------------------

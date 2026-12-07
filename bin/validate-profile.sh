@@ -158,7 +158,7 @@ if personal_profile; then
     [[ -d /sandbox/.config/gws ]] && check "gws config dir" "absent" "present" || check "gws config dir" "absent" "absent"
 else
     [[ -d /sandbox/.config/gcloud ]] && check "gcloud config dir" "present" "present" || check "gcloud config dir" "present" "absent"
-    [[ -d /sandbox/.config/gws ]] && check "gws config dir" "present" "present" || check "gws config dir" "present" "absent"
+    # gws is optional in a sandbox: a failed login on the host must not fail validation.
 fi
 
 # --- OTEL ---
